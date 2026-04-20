@@ -1,0 +1,27 @@
+[package]
+name = "sare-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio.workspace = true
+sare-core = { path = "../sare-core" }
+sare-runtime = { path = "../sare-runtime" }
+sare-memory = { path = "../sare-memory" }
+sare-ingest = { path = "../sare-ingest" }
+sare-api = { path = "../sare-api" }
+
+[lib]
+name = "sare_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sare-cli"
+path = "src/main.rs"
