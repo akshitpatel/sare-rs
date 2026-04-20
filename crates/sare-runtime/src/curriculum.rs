@@ -210,7 +210,7 @@ impl CurriculumBroker {
                 planner.suggestions_for_domains(fallback_domains.iter().map(String::as_str))
             {
                 for task in planner
-                    .heldout_tasks_for_suggestion(&suggestion)
+                    .heldout_tasks_for_suggestion_with_repo(&repo, &suggestion)?
                     .into_iter()
                     .take(limit - tasks.len())
                 {
@@ -481,7 +481,7 @@ impl AutonomousLanePlanner {
                         planner.suggestions_for_domains(focus_domains.iter().map(String::as_str))
                     {
                         for task in planner
-                            .heldout_tasks_for_suggestion(&sug)
+                            .heldout_tasks_for_suggestion_with_repo(&repo, &sug)?
                             .into_iter()
                             .take(budget - tasks.len())
                         {

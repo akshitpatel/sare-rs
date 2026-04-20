@@ -464,6 +464,9 @@ impl<'a> LearningRepo<'a> {
     }
 
     pub fn transfer_stats(&self) -> Result<TransferStats> {
+        if let Some(stats) = self.aggregate_transfer_stats_from_events()? {
+            return Ok(stats);
+        }
         let mut stmt = self.db.conn().prepare_cached(
             "SELECT runtime_transfer_attempts, runtime_transfer_successes,
                     verified_transfer_runs, verified_transfer_successes,
@@ -481,6 +484,47 @@ impl<'a> LearningRepo<'a> {
             })
         })?;
         Ok(stats)
+    }
+
+    fn aggregate_transfer_stats_from_events(&self) -> Result<Option<TransferStats>> {
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT
+                COUNT(*) AS runtime_attempts,
+                COALESCE(SUM(CASE
+                    WHEN ep.solved = 1 OR te.verified = 1 THEN 1
+                    ELSE 0
+                END), 0) AS runtime_successes,
+                COALESCE(SUM(CASE
+                    WHEN te.evaluation_type = 'heldout' THEN 1
+                    ELSE 0
+                END), 0) AS verified_runs,
+                COALESCE(SUM(CASE
+                    WHEN te.verified = 1 THEN 1
+                    ELSE 0
+                END), 0) AS verified_successes,
+                COALESCE(SUM(te.heldout_target_wins), 0) AS heldout_wins,
+                COALESCE(SUM(te.heldout_target_tests), 0) AS heldout_tests
+             FROM transfer_events te
+             LEFT JOIN episodes ep ON ep.uuid = te.solve_uuid",
+        )?;
+        let stats = stmt.query_row([], |r| {
+            Ok(TransferStats {
+                runtime_transfer_attempts: r.get(0)?,
+                runtime_transfer_successes: r.get(1)?,
+                verified_transfer_runs: r.get(2)?,
+                verified_transfer_successes: r.get(3)?,
+                heldout_target_wins: r.get(4)?,
+                heldout_target_tests: r.get(5)?,
+            })
+        })?;
+        if stats.runtime_transfer_attempts > 0
+            || stats.verified_transfer_runs > 0
+            || stats.heldout_target_tests > 0
+        {
+            Ok(Some(stats))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn transfer_suite_rows(&self) -> Result<Vec<TransferSuiteRow>> {
@@ -1981,6 +2025,63 @@ mod tests {
         let hb = repo.latest_heartbeat(RuntimeRole::Daemon).unwrap().unwrap();
         assert_eq!(hb.pid, Some(123));
         assert_eq!(hb.status, "running");
+    }
+
+    #[test]
+    fn transfer_stats_prefer_aggregated_events_when_present() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = LearningRepo::new(&db);
+        repo.set_transfer_stats(&TransferStats::default()).unwrap();
+
+        let solved = Episode::new("technology", "transfer-solved", true);
+        let solved_uuid = solved.uuid.to_string();
+        EpisodesRepo::new(&db).insert(&solved).unwrap();
+
+        let failed = Episode::new("physics", "transfer-failed", false);
+        let failed_uuid = failed.uuid.to_string();
+        EpisodesRepo::new(&db).insert(&failed).unwrap();
+
+        repo.upsert_transfer_event(&TransferEvent {
+            source_domain: "physics".into(),
+            target_domain: "technology".into(),
+            source_role: "daemon".into(),
+            proposed_transform: "semantic_grounding".into(),
+            status: "verified".into(),
+            verified: true,
+            evaluation_type: "heldout".into(),
+            heldout_target_wins: 1,
+            heldout_target_tests: 1,
+            delta: Some(0.4),
+            verified_at: Some(Utc::now()),
+            solve_uuid: Some(solved_uuid),
+            metadata: json!({"source_kind": "transfer_probe", "solved": true}),
+        })
+        .unwrap();
+
+        repo.upsert_transfer_event(&TransferEvent {
+            source_domain: "chemistry".into(),
+            target_domain: "knowledge".into(),
+            source_role: "daemon".into(),
+            proposed_transform: "semantic_grounding".into(),
+            status: "linked".into(),
+            verified: false,
+            evaluation_type: "heldout".into(),
+            heldout_target_wins: 0,
+            heldout_target_tests: 1,
+            delta: Some(0.0),
+            verified_at: None,
+            solve_uuid: Some(failed_uuid),
+            metadata: json!({"source_kind": "transfer_probe", "solved": false}),
+        })
+        .unwrap();
+
+        let stats = repo.transfer_stats().unwrap();
+        assert_eq!(stats.runtime_transfer_attempts, 2);
+        assert_eq!(stats.runtime_transfer_successes, 1);
+        assert_eq!(stats.verified_transfer_runs, 2);
+        assert_eq!(stats.verified_transfer_successes, 1);
+        assert_eq!(stats.heldout_target_wins, 1);
+        assert_eq!(stats.heldout_target_tests, 2);
     }
 
     #[test]

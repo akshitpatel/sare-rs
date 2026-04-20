@@ -1,4 +1,4 @@
-//! Lightweight semantic memory via TF-IDF + cosine similarity + prototype clustering.
+//! Lightweight semantic memory via TF-IDF + semantic projection + prototype clustering.
 //!
 //! No ML dependencies. Suitable for episode/rule retrieval by meaning,
 //! cross-domain analogy seeding, and schema matching.
@@ -18,6 +18,7 @@ use sare_memory::{Db, LearningRepo};
 
 const MAX_VOCAB: usize = 10_000;
 const MAX_INDEX: usize = 50_000;
+const SEMANTIC_DIM: usize = 192;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddingDoc {
@@ -72,6 +73,9 @@ struct EmbeddingsState {
     df: HashMap<String, u64>,
     /// doc_id → {term → tf-idf weight}
     index: HashMap<String, HashMap<String, f64>>,
+    /// doc_id → dense semantic projection for low-overlap analogy recall
+    #[serde(default)]
+    semantic_index: HashMap<String, Vec<f64>>,
     /// doc_id → document metadata
     metadata: HashMap<String, EmbeddingMeta>,
     /// clustered memory prototypes used to bias retrieval toward reusable abstractions
@@ -240,6 +244,10 @@ impl EmbeddingsIndex {
                 prototype_key: prototype_key_for(&doc.domain, &doc.representation_family),
             },
         );
+        self.state.semantic_index.insert(
+            doc.id.clone(),
+            semantic_projection(&doc.text, &doc.representation_family),
+        );
         self.dirty = true;
     }
 
@@ -252,6 +260,7 @@ impl EmbeddingsIndex {
         let tf = term_frequency(&tokens);
         let query_vec = self.tfidf_vector(&tf);
         let query_norm = l2_norm(&query_vec);
+        let query_semantic = semantic_projection(text, representation_family_for_text(text));
         if query_norm < 1e-9 {
             return vec![];
         }
@@ -263,11 +272,25 @@ impl EmbeddingsIndex {
             .map(|(id, doc_tf)| {
                 let doc_vec = self.tfidf_vector(doc_tf);
                 let doc_norm = l2_norm(&doc_vec);
-                let sim = if doc_norm < 1e-9 {
+                let lexical_sim = if doc_norm < 1e-9 {
                     0.0
                 } else {
                     dot(&query_vec, &doc_vec) / (query_norm * doc_norm)
                 };
+                let semantic_sim = self
+                    .state
+                    .semantic_index
+                    .get(id)
+                    .map(|doc_semantic| dense_cosine(&query_semantic, doc_semantic))
+                    .or_else(|| {
+                        self.state.metadata.get(id).map(|meta| {
+                            let fallback =
+                                semantic_projection(&meta.snippet, &meta.representation_family);
+                            dense_cosine(&query_semantic, &fallback)
+                        })
+                    })
+                    .unwrap_or(0.0);
+                let sim = (lexical_sim * 0.68) + (semantic_sim * 0.32);
                 (id.clone(), sim)
             })
             .collect();
@@ -548,6 +571,220 @@ fn tokenize_enriched(text: &str, representation_family: &str) -> Vec<String> {
     out.into_iter()
         .filter(|token| seen.insert(token.clone()))
         .collect()
+}
+
+fn semantic_projection(text: &str, representation_family: &str) -> Vec<f64> {
+    let mut out = vec![0.0; SEMANTIC_DIM];
+    for (token, weight) in semantic_projection_tokens(text, representation_family) {
+        project_semantic_token(&mut out, &token, weight);
+    }
+    let norm = dense_l2_norm(&out);
+    if norm > 1e-9 {
+        for value in &mut out {
+            *value /= norm;
+        }
+    }
+    out
+}
+
+fn semantic_projection_tokens(text: &str, representation_family: &str) -> Vec<(String, f64)> {
+    let lower = text.to_ascii_lowercase();
+    let mut tokens = Vec::new();
+    tokens.push((format!("repr:{representation_family}"), 0.35));
+    tokens.extend(
+        semantic_alias_tokens(text, representation_family)
+            .into_iter()
+            .map(|token| (format!("alias:{token}"), 0.7)),
+    );
+    tokens.extend(
+        abstract_frame_tokens(&lower, representation_family)
+            .into_iter()
+            .map(|token| (token, 1.1)),
+    );
+    tokens.extend(
+        character_trigram_tokens(&lower)
+            .into_iter()
+            .map(|token| (token, 0.18)),
+    );
+    let mut seen = HashSet::new();
+    tokens
+        .into_iter()
+        .filter(|(token, _)| seen.insert(token.clone()))
+        .collect()
+}
+
+fn abstract_frame_tokens(lower: &str, representation_family: &str) -> Vec<String> {
+    let mut frames = Vec::new();
+    let has_any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+
+    if has_any(&[
+        "pipeline",
+        "queue",
+        "throughput",
+        "latency",
+        "burst",
+        "pressure",
+        "volume",
+        "flow",
+        "current",
+        "traffic",
+        "stream",
+        "outlet",
+        "nozzle",
+        "replica",
+        "buffer",
+        "backlog",
+        "cache",
+    ]) {
+        frames.push("frame:flow_system".to_string());
+    }
+    if has_any(&[
+        "bottleneck",
+        "narrow",
+        "throttle",
+        "lag",
+        "falls behind",
+        "queue depth",
+        "congest",
+        "capacity",
+        "limit",
+        "constraint",
+        "outlet",
+    ]) {
+        frames.push("frame:capacity_constraint".to_string());
+    }
+    if has_any(&[
+        "pressure",
+        "backpressure",
+        "burst",
+        "backlog",
+        "queue",
+        "retry",
+        "replica",
+        "warm",
+        "misses",
+    ]) {
+        frames.push("frame:backpressure".to_string());
+    }
+    if has_any(&[
+        "retry",
+        "timeout",
+        "transient",
+        "recover",
+        "failure",
+        "backoff",
+        "resilient",
+        "fallback",
+    ]) {
+        frames.push("frame:recovery_loop".to_string());
+    }
+    if has_any(&[
+        "cache",
+        "database",
+        "replica",
+        "buffer",
+        "reservoir",
+        "memory",
+        "storage",
+        "state",
+    ]) {
+        frames.push("frame:state_store".to_string());
+    }
+    if has_any(&[
+        "scale",
+        "worker",
+        "control",
+        "feedback",
+        "governor",
+        "adjust",
+        "regulate",
+        "controller",
+    ]) {
+        frames.push("frame:feedback_control".to_string());
+    }
+    if has_any(&[
+        "ownership",
+        "borrow",
+        "alias",
+        "lock",
+        "mutex",
+        "resource",
+        "contention",
+        "exclusive",
+    ]) {
+        frames.push("frame:resource_constraint".to_string());
+    }
+    if has_any(&[
+        "force",
+        "energy",
+        "pressure",
+        "temperature",
+        "volume",
+        "heat",
+        "acceleration",
+        "mass",
+        "state change",
+    ]) {
+        frames.push("frame:physical_process".to_string());
+    }
+    if representation_family == "causal" {
+        frames.push("frame:causal_explanation".to_string());
+    }
+    if representation_family == "procedural" {
+        frames.push("frame:ordered_procedure".to_string());
+    }
+    frames
+}
+
+fn character_trigram_tokens(lower: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| token.len() >= 5)
+    {
+        let chars: Vec<_> = token.chars().collect();
+        for window in chars.windows(3).take(6) {
+            let trigram: String = window.iter().collect();
+            out.push(format!("tri:{trigram}"));
+        }
+    }
+    out
+}
+
+fn project_semantic_token(out: &mut [f64], token: &str, weight: f64) {
+    let idx = stable_hash(token) % out.len();
+    let sign = if stable_hash(&format!("{token}#")) & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    out[idx] += sign * weight;
+}
+
+fn stable_hash(token: &str) -> usize {
+    let mut hash: usize = 2_166_136_261;
+    for byte in token.as_bytes() {
+        hash ^= *byte as usize;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+fn dense_cosine(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let dot = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f64>();
+    let denom = dense_l2_norm(a) * dense_l2_norm(b);
+    if denom <= 1e-9 {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+fn dense_l2_norm(v: &[f64]) -> f64 {
+    v.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 
 fn semantic_alias_tokens(text: &str, representation_family: &str) -> Vec<String> {
@@ -896,5 +1133,32 @@ mod tests {
         let hits = index.query_cross_representation("a = b", "mathematics", 2);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].id, "artifact::knowledge::textual");
+    }
+
+    #[test]
+    fn hybrid_query_uses_semantic_projection_for_low_overlap_analogies() {
+        let mut index = EmbeddingsIndex::new();
+        index.add(&EmbeddingDoc {
+            id: "artifact::technology::bottleneck".into(),
+            domain: "technology".into(),
+            text: "database replica falls behind during bursts and queue depth rises".into(),
+            source_kind: "book".into(),
+            representation_family: "textual".into(),
+        });
+        index.add(&EmbeddingDoc {
+            id: "artifact::knowledge::irrelevant".into(),
+            domain: "knowledge".into(),
+            text: "photosynthesis stores sunlight in sugar".into(),
+            source_kind: "book".into(),
+            representation_family: "textual".into(),
+        });
+        let hits = index.query_hybrid(
+            "gas pressure rises when a narrow outlet constrains flow",
+            "physics",
+            2,
+            true,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "artifact::technology::bottleneck");
     }
 }

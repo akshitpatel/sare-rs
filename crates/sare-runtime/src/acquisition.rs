@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use sare_memory::{ArtifactRecord, Episode, LearningTask};
+use sare_memory::{ArtifactRecord, Episode, LearningRepo, LearningTask};
 use serde_json::json;
 
 const WEAK_DOMAINS: &[&str] = &[
@@ -174,32 +174,58 @@ impl AcquisitionPlanner {
         &self,
         suggestion: &AcquisitionSuggestion,
     ) -> Vec<LearningTask> {
-        heldout_templates_for_suggestion(suggestion)
-            .into_iter()
-            .map(|expression| LearningTask {
-                task_key: format!(
-                    "heldout::{}::{:016x}",
-                    suggestion.domain,
-                    stable_expression_key(&suggestion.domain, &expression)
-                ),
-                domain: suggestion.domain.clone(),
-                expression,
-                source_kind: suggestion.source_kind.clone(),
-                artifact_key: format!(
-                    "{}::{}::{}",
-                    suggestion.domain, suggestion.source_kind, suggestion.source_locator
-                ),
-                suite_name: suite_name_for_domain(&suggestion.domain).to_string(),
-                priority: suggestion.priority_boost,
-                heldout: true,
-                status: "pending".into(),
-                attempts: 0,
-                successes: 0,
-                last_result: json!({}),
-            })
-            .collect()
+        build_heldout_tasks(suggestion, heldout_templates_for_suggestion(suggestion))
     }
 
+    pub fn heldout_tasks_for_suggestion_with_repo(
+        &self,
+        repo: &LearningRepo<'_>,
+        suggestion: &AcquisitionSuggestion,
+    ) -> anyhow::Result<Vec<LearningTask>> {
+        let expressions = ranked_heldout_templates_for_suggestion(repo, suggestion)?;
+        Ok(build_heldout_tasks(suggestion, expressions))
+    }
+
+    pub fn preview_ranked_heldout_expressions(
+        &self,
+        repo: &LearningRepo<'_>,
+        suggestion: &AcquisitionSuggestion,
+    ) -> anyhow::Result<Vec<String>> {
+        ranked_heldout_templates_for_suggestion(repo, suggestion)
+    }
+}
+
+fn build_heldout_tasks(
+    suggestion: &AcquisitionSuggestion,
+    expressions: Vec<String>,
+) -> Vec<LearningTask> {
+    expressions
+        .into_iter()
+        .map(|expression| LearningTask {
+            task_key: format!(
+                "heldout::{}::{:016x}",
+                suggestion.domain,
+                stable_expression_key(&suggestion.domain, &expression)
+            ),
+            domain: suggestion.domain.clone(),
+            expression,
+            source_kind: suggestion.source_kind.clone(),
+            artifact_key: format!(
+                "{}::{}::{}",
+                suggestion.domain, suggestion.source_kind, suggestion.source_locator
+            ),
+            suite_name: suite_name_for_domain(&suggestion.domain).to_string(),
+            priority: suggestion.priority_boost,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .collect()
+}
+
+impl AcquisitionPlanner {
     pub fn transfer_suite_tasks(&self) -> Vec<LearningTask> {
         [
             (
@@ -617,12 +643,9 @@ fn heldout_templates(domain: &str) -> &'static [&'static str] {
 fn heldout_templates_for_suggestion(suggestion: &AcquisitionSuggestion) -> Vec<String> {
     let static_templates = heldout_templates(&suggestion.domain);
     if !static_templates.is_empty() {
-        return static_templates
-            .iter()
-            .map(|template| (*template).to_string())
-            .collect();
+        return expand_static_heldout_templates(&suggestion.domain, static_templates);
     }
-    vec![
+    dedup_strings(vec![
         format!(
             "Grounded causal check: In {}, identify one concrete cause -> effect link and cite the supporting evidence",
             suggestion.domain
@@ -635,7 +658,116 @@ fn heldout_templates_for_suggestion(suggestion: &AcquisitionSuggestion) -> Vec<S
             "Grounded relation check: In {}, identify one linked system constraint relationship and cite the supporting evidence",
             suggestion.domain
         ),
-    ]
+        format!(
+            "Grounded concrete-case check: In {}, explain one concrete case, the governing constraint, and the observed outcome",
+            suggestion.domain
+        ),
+        format!(
+            "Grounded critique check: In {}, describe one failure mode or counterexample that breaks a naive explanation",
+            suggestion.domain
+        ),
+    ])
+}
+
+fn expand_static_heldout_templates(domain: &str, templates: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for template in templates {
+        let trimmed = template.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        for frame in heldout_prompt_frames(domain) {
+            out.push(format_heldout_variant(domain, frame, trimmed));
+        }
+    }
+    dedup_strings(out)
+}
+
+fn heldout_prompt_frames(domain: &str) -> &'static [&'static str] {
+    match domain {
+        "technology" | "code" => &[
+            "Explain the main bottleneck, tradeoff, and stabilizing mechanism in this system: {}",
+            "Identify the likely failure mode, the trigger, and the recovery path in this system: {}",
+            "Describe how throughput, latency, coordination cost, or backpressure changes in this scenario: {}",
+        ],
+        "chemistry" => &[
+            "Explain the governing chemistry relationship, the constraint, and one observable effect: {}",
+            "Compare the cause, consequence, and limiting factor in this chemistry case: {}",
+            "Give one concrete chemistry mechanism and one failure condition for this scenario: {}",
+        ],
+        "physics" => &[
+            "Explain the physical mechanism, conserved quantity, and observable consequence here: {}",
+            "Compare the driving force, resistance, and resulting motion or state change here: {}",
+            "Give one concrete physical case and the limiting factor in this scenario: {}",
+        ],
+        "mathematics" | "arithmetic" | "algebra" | "word_problems" => &[
+            "Explain the invariant, the changed quantity, and the final computed effect here: {}",
+            "Compare the initial state, operation sequence, and resulting quantity here: {}",
+            "Give a concrete worked-case interpretation for this scenario: {}",
+        ],
+        _ => &[
+            "Explain the governing relation, one concrete case, and one counterexample here: {}",
+            "Describe the mechanism, constraint, and failure mode in this scenario: {}",
+        ],
+    }
+}
+
+fn format_heldout_variant(_domain: &str, frame: &str, template: &str) -> String {
+    if frame.contains("{}") {
+        frame.replacen("{}", template, 1)
+    } else {
+        format!("{frame} {template}")
+    }
+}
+
+fn dedup_strings(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for value in values {
+        let trimmed = value.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn ranked_heldout_templates_for_suggestion(
+    repo: &LearningRepo<'_>,
+    suggestion: &AcquisitionSuggestion,
+) -> anyhow::Result<Vec<String>> {
+    let mut ranked: Vec<_> = heldout_templates_for_suggestion(suggestion)
+        .into_iter()
+        .map(|expression| {
+            let recent_attempts = repo
+                .recent_expression_attempt_count(&suggestion.domain, &expression, 24 * 60)
+                .unwrap_or(0);
+            let recent_successes = repo
+                .recent_expression_success_count(&suggestion.domain, &expression, 7 * 24 * 60)
+                .unwrap_or(0);
+            let tie = stable_expression_key(
+                &suggestion.domain,
+                &format!(
+                    "{}::{}::{}",
+                    suggestion.source_locator, suggestion.title, expression
+                ),
+            );
+            (recent_successes, recent_attempts, tie, expression)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    Ok(ranked
+        .into_iter()
+        .map(|(_, _, _, expression)| expression)
+        .collect())
 }
 
 fn suite_name_for_domain(domain: &str) -> &'static str {
@@ -652,6 +784,7 @@ fn suite_name_for_domain(domain: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sare_memory::{Db, EpisodesRepo, LearningRepo};
 
     #[test]
     fn planner_returns_weak_domain_defaults() {
@@ -750,5 +883,47 @@ mod tests {
         let planner = AcquisitionPlanner;
         let rows = planner.suggestions_for_domains(["logic"]);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn planner_expands_static_technology_templates_into_variant_pool() {
+        let planner = AcquisitionPlanner;
+        let suggestion = planner
+            .weak_domain_defaults()
+            .into_iter()
+            .find(|s| s.domain == "technology")
+            .unwrap();
+        let tasks = planner.heldout_tasks_for_suggestion(&suggestion);
+        assert!(tasks.len() > 5);
+        assert!(tasks
+            .iter()
+            .any(|task| task.expression.contains("bottleneck")));
+        assert!(tasks
+            .iter()
+            .any(|task| task.expression.contains("failure mode")));
+    }
+
+    #[test]
+    fn ranked_heldout_templates_push_recently_solved_expression_back() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = LearningRepo::new(&db);
+        let planner = AcquisitionPlanner;
+        let suggestion = planner
+            .weak_domain_defaults()
+            .into_iter()
+            .find(|s| s.domain == "technology")
+            .unwrap();
+
+        let repeated = "A cache warms slowly after deploy and misses spike until repeated requests stabilize the hot set";
+        EpisodesRepo::new(&db)
+            .insert(&Episode::new("technology", repeated, true))
+            .unwrap();
+
+        let ranked = planner
+            .preview_ranked_heldout_expressions(&repo, &suggestion)
+            .unwrap();
+        assert!(!ranked.is_empty());
+        assert_ne!(ranked[0], repeated);
+        assert!(ranked.iter().any(|expr| expr == repeated));
     }
 }

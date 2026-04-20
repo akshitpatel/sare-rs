@@ -1815,6 +1815,8 @@ impl Orchestrator {
                         "algorithm_used": item.algorithm_used,
                         "suite_name": item.suite_name,
                         "source_kind": item.source_kind,
+                        "solved": item.solved,
+                        "heldout": item.heldout,
                     }),
                 })?;
             }
@@ -1896,7 +1898,7 @@ impl Orchestrator {
             repo.upsert_artifact(&self.acquisition_planner.as_artifact(&suggestion))?;
             for task in self
                 .acquisition_planner
-                .heldout_tasks_for_suggestion(&suggestion)
+                .heldout_tasks_for_suggestion_with_repo(&repo, &suggestion)?
             {
                 repo.upsert_learning_task(&task)?;
             }
@@ -2446,6 +2448,7 @@ fn task_to_solve_item(task: sare_memory::LearningTask) -> SolveItem {
         .with_artifact_key(task.artifact_key)
         .heldout(task.heldout)
         .with_suite_name(task.suite_name)
+        .with_task_context(task.last_result)
 }
 
 fn merge_task_result_metadata(existing: &Value, item: &crate::solver::LearnItemReport) -> Value {
@@ -2480,19 +2483,84 @@ fn synthetic_transfer_outcome(item: &crate::solver::LearnItemReport) -> Option<V
     if item.source_kind.as_deref() != Some("transfer_probe") {
         return None;
     }
-    let artifact_key = item.artifact_key.as_deref()?;
-    let parts: Vec<_> = artifact_key.split("::").collect();
-    if parts.len() < 4 {
-        return None;
-    }
+    let (source_domain, target_domain, proposed_transform) = parse_transfer_report_context(item)?;
     Some(json!({
-        "source_domain": parts[1],
-        "target_domain": parts[2],
+        "source_domain": source_domain,
+        "target_domain": target_domain,
         "status": "linked",
-        "proposed_transform": parts[3],
+        "proposed_transform": proposed_transform,
         "verified": false,
         "evaluation_type": "heldout",
     }))
+}
+
+fn parse_transfer_report_context(
+    item: &crate::solver::LearnItemReport,
+) -> Option<(String, String, String)> {
+    if let Some(artifact_key) = item.artifact_key.as_deref() {
+        let parts: Vec<_> = artifact_key.split("::").collect();
+        match parts.as_slice() {
+            ["transfer", source_domain, target_domain, proposed_transform] => {
+                return Some((
+                    (*source_domain).to_string(),
+                    (*target_domain).to_string(),
+                    (*proposed_transform).to_string(),
+                ));
+            }
+            ["cross_repr", source_domain, target_domain, proposed_transform] => {
+                return Some((
+                    (*source_domain).to_string(),
+                    (*target_domain).to_string(),
+                    (*proposed_transform).to_string(),
+                ));
+            }
+            ["hypothesis_followup", source_domain, target_domain] => {
+                return Some((
+                    (*source_domain).to_string(),
+                    (*target_domain).to_string(),
+                    "hypothesis_followup".to_string(),
+                ));
+            }
+            ["distribution_shift", source_domain, _] => {
+                return Some((
+                    (*source_domain).to_string(),
+                    item.domain.clone(),
+                    "semantic_grounding".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(suite_name) = item.suite_name.as_deref() {
+        for prefix in [
+            "semantic_transfer::",
+            "semantic_memory_transfer::",
+            "latent_memory_transfer::",
+            "transfer::",
+            "cross_repr::",
+            "hypothesis_followup::",
+        ] {
+            if let Some(rest) = suite_name.strip_prefix(prefix) {
+                if let Some((source_domain, target_domain)) = rest.split_once("->") {
+                    return Some((
+                        source_domain.to_string(),
+                        target_domain.to_string(),
+                        "semantic_grounding".to_string(),
+                    ));
+                }
+            }
+        }
+        for prefix in ["distribution_shift::", "cross_representation_followup::"] {
+            if let Some(source_domain) = suite_name.strip_prefix(prefix) {
+                return Some((
+                    source_domain.to_string(),
+                    item.domain.clone(),
+                    "semantic_grounding".to_string(),
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn apply_hypothesis_feedback(

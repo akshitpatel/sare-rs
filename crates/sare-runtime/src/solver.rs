@@ -22,7 +22,7 @@ use sare_core::{
 };
 use sare_memory::{CausalLink, Db, Episode, EpisodesRepo, Fact, LearningRepo, WorldModelRepo};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -74,6 +74,7 @@ pub struct SolveItem {
     pub artifact_key: Option<String>,
     pub heldout: bool,
     pub suite_name: Option<String>,
+    pub task_context: Option<Value>,
 }
 
 impl SolveItem {
@@ -85,6 +86,7 @@ impl SolveItem {
             artifact_key: None,
             heldout: false,
             suite_name: None,
+            task_context: None,
         }
     }
     pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
@@ -107,6 +109,18 @@ impl SolveItem {
         self.suite_name = Some(suite_name.into());
         self
     }
+    pub fn with_task_context(mut self, task_context: Value) -> Self {
+        self.task_context = Some(task_context);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransferContext {
+    source_domain: String,
+    target_domain: String,
+    proposed_transform: String,
+    source_representation: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -399,7 +413,7 @@ impl SolveLoop {
             stats.total_expansions += summary.expansions;
             stats.total_elapsed_seconds += summary.elapsed_seconds;
 
-            let transfer_outcome = derive_transfer_outcome(&domain, &summary);
+            let transfer_outcome = derive_transfer_outcome(item, &domain, &summary);
             if transfer_outcome.is_some() {
                 stats.transfer_linked_solves += 1;
             }
@@ -2139,22 +2153,17 @@ fn grounded_transfer_outcome(
     query_family: &str,
     top_score: f64,
 ) -> Option<serde_json::Value> {
-    if item.source_kind.as_deref() != Some("transfer_probe") {
-        return None;
-    }
-    let suite_name = item.suite_name.as_deref().unwrap_or_default();
-    let source_domain = suite_name
-        .strip_prefix("distribution_shift::")
-        .or_else(|| suite_name.strip_prefix("cross_representation_followup::"))
-        .unwrap_or(domain);
+    let context = transfer_context_from_solve_item(item, domain)?;
     Some(json!({
-        "source_domain": source_domain,
-        "target_domain": domain,
+        "source_domain": context.source_domain,
+        "target_domain": context.target_domain,
         "status": "linked",
-        "proposed_transform": "semantic_grounding",
+        "proposed_transform": context.proposed_transform,
         "verified": false,
-        "evaluation_type": "runtime",
-        "source_representation": query_family,
+        "evaluation_type": if item.heldout { "heldout" } else { "runtime" },
+        "source_representation": context
+            .source_representation
+            .unwrap_or_else(|| query_family.to_string()),
         "semantic_support_score": top_score,
     }))
 }
@@ -2381,7 +2390,27 @@ fn strategy_options_for_domain(domain: &str) -> &'static [Strategy] {
     }
 }
 
-fn derive_transfer_outcome(domain: &str, summary: &SearchSummary) -> Option<serde_json::Value> {
+fn derive_transfer_outcome(
+    item: &SolveItem,
+    domain: &str,
+    summary: &SearchSummary,
+) -> Option<serde_json::Value> {
+    if let Some(context) = transfer_context_from_solve_item(item, domain) {
+        let proposed_transform = summary
+            .transforms_applied
+            .last()
+            .cloned()
+            .unwrap_or_else(|| context.proposed_transform.clone());
+        return Some(json!({
+            "source_domain": context.source_domain,
+            "target_domain": context.target_domain,
+            "status": if summary.solved { "linked" } else { "pending" },
+            "proposed_transform": proposed_transform,
+            "verified": false,
+            "evaluation_type": if item.heldout { "heldout" } else { "runtime" },
+            "source_representation": context.source_representation,
+        }));
+    }
     let target_domain = match domain {
         "mathematics" | "arithmetic" | "algebra" => Some("word_problems"),
         "science" => Some("technology"),
@@ -2399,6 +2428,152 @@ fn derive_transfer_outcome(domain: &str, summary: &SearchSummary) -> Option<serd
         "verified": false,
         "evaluation_type": "runtime",
     }))
+}
+
+fn transfer_context_from_solve_item(
+    item: &SolveItem,
+    default_target_domain: &str,
+) -> Option<TransferContext> {
+    if item.source_kind.as_deref() != Some("transfer_probe") {
+        return None;
+    }
+    let metadata = item.task_context.as_ref();
+    let fallback = parse_transfer_context_from_parts(
+        item.artifact_key.as_deref(),
+        item.suite_name.as_deref(),
+        default_target_domain,
+    );
+    let source_domain = metadata
+        .and_then(|value| value.get("source_domain"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| fallback.as_ref().map(|ctx| ctx.source_domain.clone()))
+        .unwrap_or_else(|| default_target_domain.to_string());
+    let target_domain = metadata
+        .and_then(|value| value.get("target_domain"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| fallback.as_ref().map(|ctx| ctx.target_domain.clone()))
+        .unwrap_or_else(|| default_target_domain.to_string());
+    let proposed_transform = metadata
+        .and_then(|value| value.get("mutation_family"))
+        .or_else(|| metadata.and_then(|value| value.get("generator_kind")))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| fallback.as_ref().map(|ctx| ctx.proposed_transform.clone()))
+        .unwrap_or_else(|| "semantic_grounding".to_string());
+    let source_representation = metadata
+        .and_then(|value| value.get("source_representation"))
+        .or_else(|| metadata.and_then(|value| value.get("semantic_representation_family")))
+        .or_else(|| metadata.and_then(|value| value.get("target_representation")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(TransferContext {
+        source_domain,
+        target_domain,
+        proposed_transform,
+        source_representation,
+    })
+}
+
+fn parse_transfer_context_from_parts(
+    artifact_key: Option<&str>,
+    suite_name: Option<&str>,
+    default_target_domain: &str,
+) -> Option<TransferContext> {
+    let suite_ctx =
+        suite_name.and_then(|suite| parse_transfer_suite_name(suite, default_target_domain));
+    let artifact_ctx = artifact_key
+        .and_then(|artifact| parse_transfer_artifact_key(artifact, default_target_domain));
+    match (suite_ctx, artifact_ctx) {
+        (Some(mut suite), Some(artifact)) => {
+            if suite.proposed_transform == "semantic_grounding"
+                && artifact.proposed_transform != "semantic_grounding"
+            {
+                suite.proposed_transform = artifact.proposed_transform;
+            }
+            Some(suite)
+        }
+        (Some(suite), None) => Some(suite),
+        (None, Some(artifact)) => Some(artifact),
+        (None, None) => None,
+    }
+}
+
+fn parse_transfer_suite_name(
+    suite_name: &str,
+    default_target_domain: &str,
+) -> Option<TransferContext> {
+    for prefix in [
+        "semantic_transfer::",
+        "semantic_memory_transfer::",
+        "latent_memory_transfer::",
+        "transfer::",
+        "cross_repr::",
+        "hypothesis_followup::",
+    ] {
+        if let Some(rest) = suite_name.strip_prefix(prefix) {
+            if let Some((source_domain, target_domain)) = rest.split_once("->") {
+                return Some(TransferContext {
+                    source_domain: source_domain.to_string(),
+                    target_domain: target_domain.to_string(),
+                    proposed_transform: "semantic_grounding".to_string(),
+                    source_representation: None,
+                });
+            }
+        }
+    }
+    for prefix in ["distribution_shift::", "cross_representation_followup::"] {
+        if let Some(source_domain) = suite_name.strip_prefix(prefix) {
+            return Some(TransferContext {
+                source_domain: source_domain.to_string(),
+                target_domain: default_target_domain.to_string(),
+                proposed_transform: "semantic_grounding".to_string(),
+                source_representation: None,
+            });
+        }
+    }
+    None
+}
+
+fn parse_transfer_artifact_key(
+    artifact_key: &str,
+    default_target_domain: &str,
+) -> Option<TransferContext> {
+    let parts: Vec<_> = artifact_key.split("::").collect();
+    match parts.as_slice() {
+        ["transfer", source_domain, target_domain, proposed_transform] => Some(TransferContext {
+            source_domain: (*source_domain).to_string(),
+            target_domain: (*target_domain).to_string(),
+            proposed_transform: (*proposed_transform).to_string(),
+            source_representation: None,
+        }),
+        ["cross_repr", source_domain, target_domain, proposed_transform] => Some(TransferContext {
+            source_domain: (*source_domain).to_string(),
+            target_domain: (*target_domain).to_string(),
+            proposed_transform: (*proposed_transform).to_string(),
+            source_representation: Some("cross_representation".to_string()),
+        }),
+        ["hypothesis_followup", source_domain, target_domain] => Some(TransferContext {
+            source_domain: (*source_domain).to_string(),
+            target_domain: (*target_domain).to_string(),
+            proposed_transform: "hypothesis_followup".to_string(),
+            source_representation: None,
+        }),
+        ["distribution_shift", source_domain, _] => Some(TransferContext {
+            source_domain: (*source_domain).to_string(),
+            target_domain: default_target_domain.to_string(),
+            proposed_transform: "semantic_grounding".to_string(),
+            source_representation: None,
+        }),
+        ["cross_followup", _target_domain, _] => Some(TransferContext {
+            source_domain: default_target_domain.to_string(),
+            target_domain: default_target_domain.to_string(),
+            proposed_transform: "semantic_grounding".to_string(),
+            source_representation: Some("cross_representation".to_string()),
+        }),
+        _ => None,
+    }
 }
 
 fn predicted_delta_for_strategy(strategy: Strategy, initial_energy: f64, solved: bool) -> f64 {
@@ -2466,6 +2641,36 @@ mod tests {
         assert_eq!(infer_domain("x + 0"), "algebra");
         assert_eq!(infer_domain("2 + 2"), "arithmetic");
         assert_eq!(infer_domain("~A"), "logic");
+    }
+
+    #[test]
+    fn transfer_context_prefers_task_metadata_and_falls_back_to_suite_names() {
+        let item = SolveItem::new("pressure changes flow")
+            .with_domain("technology")
+            .with_source_kind("transfer_probe")
+            .with_artifact_key("distribution_shift::knowledge::abc")
+            .with_suite_name("cross_representation_followup::knowledge")
+            .with_task_context(json!({
+                "source_domain": "physics",
+                "target_domain": "technology",
+                "mutation_family": "cross_representation",
+                "source_representation": "grounded",
+            }));
+        let ctx = transfer_context_from_solve_item(&item, "technology").unwrap();
+        assert_eq!(ctx.source_domain, "physics");
+        assert_eq!(ctx.target_domain, "technology");
+        assert_eq!(ctx.proposed_transform, "cross_representation");
+        assert_eq!(ctx.source_representation.as_deref(), Some("grounded"));
+
+        let fallback = SolveItem::new("pressure changes flow")
+            .with_domain("technology")
+            .with_source_kind("transfer_probe")
+            .with_artifact_key("transfer::chemistry::technology::latent_memory")
+            .with_suite_name("semantic_transfer::chemistry->technology");
+        let fallback_ctx = transfer_context_from_solve_item(&fallback, "technology").unwrap();
+        assert_eq!(fallback_ctx.source_domain, "chemistry");
+        assert_eq!(fallback_ctx.target_domain, "technology");
+        assert_eq!(fallback_ctx.proposed_transform, "latent_memory");
     }
 
     #[test]
