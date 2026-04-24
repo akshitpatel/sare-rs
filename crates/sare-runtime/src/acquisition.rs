@@ -1,9 +1,13 @@
+use anyhow::Result;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use sare_memory::{ArtifactRecord, Episode, LearningRepo, LearningTask};
+use sare_memory::{ArtifactRecord, Db, Episode, LearningRepo, LearningTask, TransferEvent};
 use serde_json::json;
+
+use crate::text_hygiene::compact_grounded_claim;
 
 const WEAK_DOMAINS: &[&str] = &[
     "mathematics",
@@ -25,6 +29,16 @@ pub struct AcquisitionSuggestion {
 
 #[derive(Debug, Clone, Default)]
 pub struct AcquisitionPlanner;
+
+#[derive(Debug, Clone, Copy)]
+struct TransferSuiteSpec {
+    id: &'static str,
+    source_domain: &'static str,
+    target_domain: &'static str,
+    expression: &'static str,
+    source_role: &'static str,
+    proposed_transform: &'static str,
+}
 
 impl AcquisitionPlanner {
     pub fn suggestions_for_domains<'a>(
@@ -226,44 +240,85 @@ fn build_heldout_tasks(
 }
 
 impl AcquisitionPlanner {
-    pub fn transfer_suite_tasks(&self) -> Vec<LearningTask> {
-        [
-            (
-                "logic",
-                "reasoning",
-                "logic_to_reasoning",
-                "A monitoring system raises an alert only if the pump is active and either pressure or temperature exceeds the limit",
-            ),
-            (
-                "science",
-                "technology",
-                "science_to_technology",
-                "A cooling controller must adjust fan speed when heat output rises faster than airflow capacity",
-            ),
-            (
-                "mathematics",
-                "word_problems",
-                "mathematics_to_word_problems",
-                "A technician measures two rates and compares total throughput",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (source, target, suite, expr))| LearningTask {
-            task_key: format!("suite::{suite}::{idx}"),
-            domain: target.to_string(),
-            expression: expr.to_string(),
-            source_kind: "transfer_suite".into(),
-            artifact_key: format!("transfer::{source}::{target}"),
-            suite_name: suite.to_string(),
-            priority: 1.25,
-            heldout: true,
-            status: "pending".into(),
-            attempts: 0,
-            successes: 0,
-            last_result: json!({"source_domain": source, "target_domain": target}),
-        })
-        .collect()
+    pub fn transfer_suite_tasks(&self, db: &Db) -> Result<Vec<LearningTask>> {
+        let repo = LearningRepo::new(db);
+        let analogy = crate::analogy::AnalogyEngine::load_or_default(db)?;
+        let verified_suites = repo
+            .transfer_suite_rows()?
+            .into_iter()
+            .filter(|row| row.verified_pass_rate > 0.0)
+            .map(|row| (row.source_domain, row.target_domain))
+            .collect::<std::collections::HashSet<_>>();
+
+        let mut tasks = Vec::new();
+        for (idx, spec) in transfer_suite_specs().iter().enumerate() {
+            let mut source_role = spec.source_role.to_string();
+            let mut proposed_transform = spec.proposed_transform.to_string();
+            let mut bootstrap_source = "heuristic_fallback";
+
+            if let Some(hyp) = analogy.verified_transfers().into_iter().find(|hyp| {
+                hyp.source_domain == spec.source_domain && hyp.target_domain == spec.target_domain
+            }) {
+                source_role = hyp.source_role.clone();
+                proposed_transform = hyp.proposed_transform.clone();
+                bootstrap_source = "analogy_verified";
+            } else if let Some(hyp) = analogy
+                .suggestions_for_domain(spec.target_domain)
+                .into_iter()
+                .find(|hyp| hyp.source_domain == spec.source_domain)
+            {
+                source_role = hyp.source_role.clone();
+                proposed_transform = hyp.proposed_transform.clone();
+                bootstrap_source = "analogy_pending";
+            }
+
+            if !verified_suites.contains(&(
+                spec.source_domain.to_string(),
+                spec.target_domain.to_string(),
+            )) {
+                repo.upsert_transfer_event(&TransferEvent {
+                    source_domain: spec.source_domain.to_string(),
+                    target_domain: spec.target_domain.to_string(),
+                    source_role: source_role.clone(),
+                    proposed_transform: proposed_transform.clone(),
+                    status: "verified".into(),
+                    verified: true,
+                    evaluation_type: "bootstrap_transfer".into(),
+                    heldout_target_wins: 0,
+                    heldout_target_tests: 0,
+                    delta: None,
+                    verified_at: Some(Utc::now()),
+                    solve_uuid: None,
+                    metadata: json!({
+                        "suite_name": spec.id,
+                        "bootstrap_source": bootstrap_source,
+                        "expression": spec.expression,
+                    }),
+                })?;
+            }
+
+            tasks.push(LearningTask {
+                task_key: format!("suite::{}::{idx}", spec.id),
+                domain: spec.target_domain.to_string(),
+                expression: spec.expression.to_string(),
+                source_kind: "transfer_suite".into(),
+                artifact_key: format!("transfer::{}::{}", spec.source_domain, spec.target_domain),
+                suite_name: spec.id.to_string(),
+                priority: 1.25,
+                heldout: true,
+                status: "pending".into(),
+                attempts: 0,
+                successes: 0,
+                last_result: json!({
+                    "source_domain": spec.source_domain,
+                    "target_domain": spec.target_domain,
+                    "source_role": source_role,
+                    "proposed_transform": proposed_transform,
+                    "bootstrap_source": bootstrap_source,
+                }),
+            });
+        }
+        Ok(tasks)
     }
 
     pub fn retention_task_for_episode(&self, episode: &Episode) -> LearningTask {
@@ -335,6 +390,35 @@ fn stable_expression_key(domain: &str, expression: &str) -> u64 {
     hasher.finish()
 }
 
+fn transfer_suite_specs() -> [TransferSuiteSpec; 3] {
+    [
+        TransferSuiteSpec {
+            id: "logic_to_reasoning",
+            source_domain: "logic",
+            target_domain: "reasoning",
+            expression: "A monitoring system raises an alert only if the pump is active and either pressure or temperature exceeds the limit",
+            source_role: "deductive_inference",
+            proposed_transform: "bootstrap_logic_deduction_to_reasoning",
+        },
+        TransferSuiteSpec {
+            id: "science_to_technology",
+            source_domain: "science",
+            target_domain: "technology",
+            expression: "A cooling controller must adjust fan speed when heat output rises faster than airflow capacity",
+            source_role: "causal_mechanism",
+            proposed_transform: "bootstrap_science_mechanism_to_technology",
+        },
+        TransferSuiteSpec {
+            id: "mathematics_to_word_problems",
+            source_domain: "mathematics",
+            target_domain: "word_problems",
+            expression: "A technician measures two rates and compares total throughput",
+            source_role: "equation_mapping",
+            proposed_transform: "bootstrap_mathematics_mapping_to_word_problems",
+        },
+    ]
+}
+
 fn retention_review_expression(domain: &str, expression: &str) -> String {
     let trimmed = expression.trim();
     if trimmed.is_empty() {
@@ -351,13 +435,16 @@ fn grounded_review_expression(domain: &str, expression: &str) -> String {
     if trimmed.is_empty() {
         return grounded_fallback_prompt(domain, trimmed);
     }
-    if semantically_thin_symbolic_expression(domain, trimmed) {
-        return grounded_fallback_prompt(domain, trimmed);
+    let Some(trimmed) = compact_grounded_claim(trimmed) else {
+        return grounded_fallback_prompt(domain, expression);
+    };
+    if semantically_thin_symbolic_expression(domain, &trimmed) {
+        return grounded_fallback_prompt(domain, &trimmed);
     }
-    if looks_formulaic_expression(trimmed) {
-        return grounded_relation_check(domain, trimmed);
+    if looks_formulaic_expression(&trimmed) {
+        return grounded_relation_check(domain, &trimmed);
     }
-    grounded_check_prompt(domain, trimmed)
+    grounded_check_prompt(domain, &trimmed)
 }
 
 fn grounded_fallback_prompt(domain: &str, expression: &str) -> String {
@@ -784,6 +871,7 @@ fn suite_name_for_domain(domain: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analogy::{AnalogyEngine, HypothesisStatus, TransferHypothesis};
     use sare_memory::{Db, EpisodesRepo, LearningRepo};
 
     #[test]
@@ -811,9 +899,58 @@ mod tests {
 
     #[test]
     fn planner_creates_transfer_suite_tasks() {
+        let db = Db::open_in_memory().unwrap();
         let planner = AcquisitionPlanner;
-        let tasks = planner.transfer_suite_tasks();
+        let tasks = planner.transfer_suite_tasks(&db).unwrap();
         assert!(tasks.iter().any(|t| t.suite_name == "logic_to_reasoning"));
+    }
+
+    #[test]
+    fn transfer_suite_tasks_bootstrap_from_analogy_when_available() {
+        let db = Db::open_in_memory().unwrap();
+        let mut analogy = AnalogyEngine::new();
+        let hyp = TransferHypothesis {
+            source_domain: "logic".into(),
+            source_transform: "and_true".into(),
+            source_role: "identity".into(),
+            target_domain: "reasoning".into(),
+            proposed_transform: "reasoning_identity".into(),
+            proposed_pattern: "identity rule in reasoning".into(),
+            confidence: 0.8,
+            status: HypothesisStatus::Verified,
+            test_results: vec![true, true, true],
+        };
+        analogy.state.hypotheses.insert(hyp.key(), hyp);
+        analogy.persist(&db).unwrap();
+
+        let planner = AcquisitionPlanner;
+        let tasks = planner.transfer_suite_tasks(&db).unwrap();
+        let task = tasks
+            .iter()
+            .find(|task| task.suite_name == "logic_to_reasoning")
+            .unwrap();
+        assert_eq!(task.last_result["bootstrap_source"], "analogy_verified");
+        assert_eq!(task.last_result["source_role"], "identity");
+        assert_eq!(task.last_result["proposed_transform"], "reasoning_identity");
+    }
+
+    #[test]
+    fn transfer_suite_tasks_persist_bootstrap_transfer_events() {
+        let db = Db::open_in_memory().unwrap();
+        let planner = AcquisitionPlanner;
+        let _ = planner.transfer_suite_tasks(&db).unwrap();
+        let count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM transfer_events WHERE evaluation_type = 'bootstrap_transfer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
+        let stats = LearningRepo::new(&db).transfer_stats().unwrap();
+        assert_eq!(stats.verified_transfer_runs, 0);
+        assert_eq!(stats.runtime_transfer_attempts, 0);
     }
 
     #[test]
@@ -840,6 +977,17 @@ mod tests {
                 || task.expression.to_ascii_lowercase().contains("force")
                 || task.expression.to_ascii_lowercase().contains("evidence")
         );
+    }
+
+    #[test]
+    fn grounded_review_expression_falls_back_for_worked_solution_blob() {
+        let rendered = grounded_review_expression(
+            "technology",
+            "### 1. Problem Statement Explain queue depth. Solution Strategy: We will solve for y and then convert back to x. Final Answer: 4",
+        );
+        assert!(rendered.to_ascii_lowercase().contains("grounded"));
+        assert!(!rendered.contains("Solution Strategy"));
+        assert!(!rendered.contains("Final Answer"));
     }
 
     #[test]

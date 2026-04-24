@@ -25,6 +25,7 @@ pub const DEFAULT_BROADCAST_INTERVAL_SECS: u64 = 5;
 
 /// Decay half-life in seconds (bids decay to 50% after this time).
 pub const BID_DECAY_HALFLIFE_SECS: f64 = 30.0;
+pub const RECENT_WINNER_LIMIT: usize = 12;
 
 /// An attention bid submitted by a module.
 #[derive(Debug, Clone)]
@@ -91,6 +92,8 @@ pub struct GlobalWorkspace {
     last_winner: RwLock<Option<String>>,
     /// Last winning bid (for control integration).
     last_winning_bid: RwLock<Option<AttentionBid>>,
+    /// Recent winners for short-term focus history.
+    recent_winners: RwLock<VecDeque<AttentionBid>>,
     /// Whether the workspace is active.
     active: RwLock<bool>,
 }
@@ -118,6 +121,7 @@ impl GlobalWorkspace {
             broadcast_count: RwLock::new(0),
             last_winner: RwLock::new(None),
             last_winning_bid: RwLock::new(None),
+            recent_winners: RwLock::new(VecDeque::with_capacity(RECENT_WINNER_LIMIT)),
             active: RwLock::new(true),
         }
     }
@@ -165,11 +169,19 @@ impl GlobalWorkspace {
 
     /// Get metrics about the workspace.
     pub async fn metrics(&self) -> WorkspaceMetrics {
+        let recent_winners = self
+            .recent_winners
+            .read()
+            .await
+            .iter()
+            .map(|bid| bid.module.clone())
+            .collect();
         WorkspaceMetrics {
             bid_count: self.bid_count().await,
             listener_count: self.listener_count().await,
             broadcast_count: *self.broadcast_count.read().await,
             last_winner: self.last_winner.read().await.clone(),
+            recent_winners,
             is_active: *self.active.read().await,
         }
     }
@@ -180,6 +192,10 @@ impl GlobalWorkspace {
 
     pub async fn last_winner(&self) -> Option<AttentionBid> {
         self.last_winning_bid.read().await.clone()
+    }
+
+    pub async fn recent_winners(&self) -> Vec<AttentionBid> {
+        self.recent_winners.read().await.iter().cloned().collect()
     }
 
     /// Run the broadcast loop.
@@ -244,6 +260,13 @@ impl GlobalWorkspace {
             // Update metrics
             *self.last_winner.write().await = Some(winner.module.clone());
             *self.last_winning_bid.write().await = Some(winner.clone());
+            {
+                let mut recent = self.recent_winners.write().await;
+                recent.push_front(winner.clone());
+                while recent.len() > RECENT_WINNER_LIMIT {
+                    recent.pop_back();
+                }
+            }
             *self.broadcast_count.write().await += 1;
 
             // Notify listeners
@@ -352,6 +375,7 @@ pub struct WorkspaceMetrics {
     pub listener_count: usize,
     pub broadcast_count: u64,
     pub last_winner: Option<String>,
+    pub recent_winners: Vec<String>,
     pub is_active: bool,
 }
 

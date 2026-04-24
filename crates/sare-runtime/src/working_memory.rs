@@ -8,6 +8,7 @@ use sare_memory::{Db, LearningRepo, WorldModelRepo};
 
 use crate::embeddings::EmbeddingsIndex;
 use crate::latent_memory::LatentMemory;
+use crate::text_hygiene::compact_causal_summary;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -149,16 +150,28 @@ impl WorkingMemoryEngine {
         for link in world_repo
             .causal_links_for_domain(focus_domain)?
             .into_iter()
-            .take(6)
         {
+            let Some((cause, effect, mechanism)) =
+                compact_causal_summary(&link.cause, &link.effect, &link.mechanism)
+            else {
+                continue;
+            };
             items.push(WorkingMemoryItem {
                 kind: WorkingMemoryKind::CausalLink,
                 domain: link.domain.clone(),
-                key: format!("{}__{}__{}", link.cause, link.mechanism, link.effect),
-                summary: format!("{} -> {} [{}]", link.cause, link.effect, link.mechanism),
+                key: format!("{cause}__{mechanism}__{effect}"),
+                summary: format!("{cause} -> {effect} [{mechanism}]"),
                 salience: link.confidence + (link.evidence_count as f64).min(5.0) * 0.1,
                 source: "causal_links".into(),
             });
+            if items
+                .iter()
+                .filter(|item| item.kind == WorkingMemoryKind::CausalLink)
+                .count()
+                >= 6
+            {
+                break;
+            }
         }
 
         if let Some(snapshot) = repo.latest_snapshot("hypothesis_generation")? {
@@ -273,7 +286,7 @@ impl WorkingMemoryEngine {
             }
         }
 
-        let embeddings = EmbeddingsIndex::load(db)?;
+        let embeddings = EmbeddingsIndex::load_ready(db, 2_000)?;
         for hit in embeddings
             .query_hybrid(&query, focus_domain, 4, true)
             .into_iter()
@@ -515,5 +528,30 @@ mod tests {
         assert!(snapshot.active_contradictions > 0);
         assert!(!snapshot.items.is_empty());
         assert!(snapshot.salience_for_domain("chemistry") > 0.0);
+    }
+
+    #[test]
+    fn build_snapshot_skips_noisy_causal_links() {
+        let db = Db::open_in_memory().unwrap();
+        let world = WorldModelRepo::new(&db);
+        world
+            .upsert_causal(&CausalLink {
+                domain: "technology".into(),
+                cause: "solution means ### 1. Problem Statement queue depth".into(),
+                effect: "verified_explanation::Solution Strategy: We will solve for y and then convert back to x. Final Answer: 4".into(),
+                mechanism: "verified_explanation::worked_solution".into(),
+                confidence: 0.9,
+                evidence_count: 2,
+                last_observed: Some(Utc::now()),
+            })
+            .unwrap();
+
+        let snapshot = WorkingMemoryEngine
+            .build_snapshot(&db, "technology", Some("queue depth"), 8)
+            .unwrap();
+        assert!(!snapshot
+            .items
+            .iter()
+            .any(|item| item.summary.contains("Problem Statement")));
     }
 }

@@ -167,7 +167,7 @@ impl SelfModelEngine {
             }
         }
         let transfer_failure_pressure = transfer_failure_pressure(db)?;
-        let semantic_stats = EmbeddingsIndex::load(db)
+        let semantic_stats = EmbeddingsIndex::load_ready(db, 2_000)
             .ok()
             .map(|idx| idx.stats())
             .unwrap_or_else(|| serde_json::json!({}));

@@ -3,14 +3,15 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use sare_memory::{
-    ConceptFormationRepo, Db, EpisodesRepo, GroundedSummary, LearningRepo, RescueRow,
-    RetentionSummary, RunMarker, RuntimeHeartbeat, RuntimeRole, RuntimeStatus, SnapshotRecord,
-    SourceReuseRow, SourceTaskCount, StrategyOutcomeUpdate, TaskQueueSummary, TaskResultUpdate,
-    TransferEvent, TransferStats, TransferSuiteRow, WorldModelRepo,
+    AbstractionRepo, AbstractionStatus, ConceptFormationRepo, Db, EpisodesRepo, GroundedSummary,
+    LearningRepo, RescueRow, RetentionSummary, RunMarker, RuntimeHeartbeat, RuntimeRole,
+    RuntimeStatus, SnapshotRecord, SourceReuseRow, SourceTaskCount, StrategyOutcomeUpdate,
+    TaskQueueSummary, TaskResultUpdate, TransferEvent, TransferStats, TransferSuiteRow,
+    WorldModelRepo,
 };
 
 use crate::acquisition::{AcquisitionPlanner, AcquisitionSuggestion};
@@ -20,7 +21,8 @@ use crate::cognition::{CognitionContext, CognitionEngine};
 use crate::consolidation::Consolidator;
 use crate::curriculum::{CurriculumBroker, CurriculumPlan};
 use crate::developmental_curriculum::DevelopmentalCurriculum;
-use crate::embeddings::EmbeddingsIndex;
+use crate::embeddings::{semantic_similarity_for_texts, EmbeddingsIndex};
+use crate::generalization::GeneralizationEngine;
 use crate::goal_setter::GoalSetter;
 use crate::homeostasis::{DopamineState, DopamineSystem, HomeostaticState, HomeostaticSystem};
 use crate::latent_memory::LatentMemory;
@@ -31,6 +33,11 @@ use crate::social::{SocialConsensus, SocialCoordinator};
 use crate::solver::{LearnCycleReport, SolveItem, SolveLoop};
 use crate::synthesizer::TransformSynthesizer;
 use crate::task_generator::InternalTaskGenerator;
+use crate::workers::{
+    default_worker_states, worker_budget, worker_kinds, AcquisitionWorker, LearnerWorker,
+    PlannerWorker, RetentionWorker, SynthesizerWorker, TransferWorker, WorkerKind, WorkerProposal,
+    WorkerRuntimeState, WorkerSnapshot, WorldModelWorker,
+};
 use crate::working_memory::WorkingMemoryEngine;
 use crate::world::WorldSimulator;
 
@@ -219,15 +226,61 @@ pub struct SymbolicDominanceReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UniqueEvidenceReport {
+    pub recent_events: usize,
+    pub unique_canonical_seeds: usize,
+    pub unique_seed_ratio: f64,
+    pub unique_domains: usize,
+    pub unique_sources: usize,
+    pub unique_transfer_pairs: usize,
+    pub unique_abstractions_reused: usize,
+    pub far_transfer_ratio: f64,
+    pub canonical_monoculture_share: f64,
+    pub domain_monoculture_share: f64,
+    pub source_monoculture_share: f64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReplayWindowReport {
+    pub recent_solved: usize,
+    pub hot_domains: Vec<String>,
+    pub hot_sources: Vec<String>,
+    pub hot_families: Vec<String>,
+    pub hot_canonicals: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TruthGateReport {
     pub passed: bool,
     pub status: String,
     pub score: f64,
     pub reasons: Vec<String>,
     pub repeated_expression_leak: RepeatedExpressionLeakReport,
+    pub replay_window: ReplayWindowReport,
+    pub unique_evidence: UniqueEvidenceReport,
     pub verified_transfer: TransferQualityReport,
     pub grounded_learning: GroundedLearningReport,
     pub symbolic_dominance: SymbolicDominanceReport,
+}
+
+#[derive(Debug, Clone)]
+struct RecentSolvedEvent {
+    domain: String,
+    source_kind: String,
+    expression: String,
+    family: String,
+    canonical: String,
+}
+
+#[derive(Debug, Default)]
+struct ExecutionQuotaWindow {
+    total_solved: usize,
+    domain_counts: HashMap<String, usize>,
+    source_counts: HashMap<String, usize>,
+    family_counts: HashMap<String, usize>,
+    canonical_counts: HashMap<String, usize>,
+    recent: Vec<RecentSolvedEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +306,11 @@ pub struct BrainSnapshot {
     pub generated_at: chrono::DateTime<Utc>,
     pub runtime: RuntimeStatus,
     pub truth: RuntimeTruthSnapshot,
+    pub generalization: Value,
+    pub worker_status: Vec<WorkerSnapshot>,
+    pub frontier_quality: Value,
+    pub agi_roadmap_status: Value,
+    pub recent_workspace_winners: Vec<WorkspaceFocus>,
     pub memory_systems: Value,
     pub homeostasis: HomeostaticState,
     pub dopamine: DopamineState,
@@ -294,9 +352,14 @@ pub struct Orchestrator {
     /// Last world model delta from ingestion.
     pub last_wm_delta: sare_ingest::WorldModelDelta,
     pub workspace_focus: Option<WorkspaceFocus>,
+    worker_states: HashMap<WorkerKind, WorkerRuntimeState>,
+    last_worker_snapshots: Vec<WorkerSnapshot>,
+    last_worker_resolution: Value,
     last_cycle_at: Option<chrono::DateTime<Utc>>,
     last_snapshot_at: Option<chrono::DateTime<Utc>>,
+    last_slow_lane_at: Option<chrono::DateTime<Utc>>,
     last_self_model_at: Option<chrono::DateTime<Utc>>,
+    policy_pause_streak: usize,
 }
 
 impl Orchestrator {
@@ -328,18 +391,30 @@ impl Orchestrator {
             cached_self_model: None,
             last_wm_delta: sare_ingest::WorldModelDelta::default(),
             workspace_focus: None,
+            worker_states: default_worker_states(),
+            last_worker_snapshots: Vec::new(),
+            last_worker_resolution: Value::Null,
             last_cycle_at: None,
             last_snapshot_at: None,
+            last_slow_lane_at: None,
             last_self_model_at: None,
+            policy_pause_streak: 0,
         }
     }
 
     pub fn boot(&mut self, db: &Db) -> Result<RuntimeStatus> {
         let repo = LearningRepo::new(db);
         let now = Utc::now();
+        let recovered_running_tasks = repo.requeue_running_tasks(&json!({
+            "reason": "daemon_boot_recovery",
+            "recovered_at": now.to_rfc3339(),
+            "role": self.config.role.as_str(),
+            "pid": self.config.pid,
+        }))?;
         self.homeostasis = HomeostaticSystem::load_or_default(db)?;
         self.dopamine = DopamineSystem::load_or_default(db)?;
         self.goal_setter = GoalSetter::load(db).unwrap_or_default();
+        self.refresh_goal_setter_from_live_rates(db)?;
         self.affective = AffectiveEnergy::load(db).unwrap_or_default();
         self.corpus_manager.load_progress(db)?;
         self.cached_self_model = SelfModelEngine::load_latest(db)?;
@@ -366,7 +441,11 @@ impl Orchestrator {
             db,
             "booting",
             true,
-            json!({"booted_at": now.to_rfc3339(), "role": self.config.role.as_str()}),
+            json!({
+                "booted_at": now.to_rfc3339(),
+                "role": self.config.role.as_str(),
+                "recovered_running_tasks": recovered_running_tasks,
+            }),
         )?;
         self.ensure_seed_learning_state(db)?;
         self.homeostasis.persist(db)?;
@@ -376,15 +455,398 @@ impl Orchestrator {
         Ok(status)
     }
 
+    fn refresh_goal_setter_from_live_rates(&mut self, db: &Db) -> Result<()> {
+        if let Ok(rates) = LearningRepo::new(db).live_domain_rates(64) {
+            let rate_map: HashMap<String, f64> = rates
+                .iter()
+                .map(|row| (row.domain.clone(), row.solve_rate))
+                .collect();
+            self.goal_setter.generate_from_domain_rates(&rate_map);
+            self.goal_setter.update_progress(&rate_map);
+            self.goal_setter.save(db)?;
+        }
+        Ok(())
+    }
+
+    fn tick_workers(
+        &mut self,
+        db: &Db,
+        batch_size: usize,
+        grounded_failure_breakdown: Option<&GroundedFailureBreakdown>,
+    ) -> Result<Vec<WorkerSnapshot>> {
+        let self_model = self.cached_self_model.as_ref().cloned().unwrap_or_default();
+        let policy = crate::learning_policy::LearningDirector::compute_policy(
+            db,
+            &self_model,
+            &self.last_wm_delta,
+        )?;
+        let truth_gate = self.learning_truth_gate(db).ok();
+        let truth_blocked = truth_gate
+            .as_ref()
+            .map(|report| !report.passed)
+            .unwrap_or(false);
+        let hotspot_count = truth_gate
+            .as_ref()
+            .map(|report| report.repeated_expression_leak.hotspot_count)
+            .unwrap_or(0);
+        let max_repeat = truth_gate
+            .as_ref()
+            .map(|report| report.repeated_expression_leak.max_repeat)
+            .unwrap_or(0);
+        let mut snapshots = Vec::new();
+        let worker_results: Vec<(WorkerKind, Result<WorkerSnapshot>)> = vec![
+            (
+                WorkerKind::Acquisition,
+                AcquisitionWorker.tick(
+                    db,
+                    &self.acquisition_planner,
+                    self.worker_states
+                        .get(&WorkerKind::Acquisition)
+                        .cloned()
+                        .unwrap_or_default()
+                        .health(),
+                ),
+            ),
+            (
+                WorkerKind::Planner,
+                PlannerWorker.tick(
+                    db,
+                    &self.curriculum_broker,
+                    &self.acquisition_planner,
+                    &self.meta_engine,
+                    &self_model,
+                    &policy,
+                    &self.last_wm_delta,
+                    &self.config.autonomy,
+                    batch_size,
+                    self.worker_states
+                        .get(&WorkerKind::Planner)
+                        .cloned()
+                        .unwrap_or_default()
+                        .health(),
+                ),
+            ),
+            (
+                WorkerKind::Learner,
+                LearnerWorker.tick(
+                    db,
+                    batch_size,
+                    truth_blocked,
+                    hotspot_count,
+                    max_repeat,
+                    self.worker_states
+                        .get(&WorkerKind::Learner)
+                        .cloned()
+                        .unwrap_or_default()
+                        .health(),
+                ),
+            ),
+            (
+                WorkerKind::Transfer,
+                TransferWorker.tick(
+                    db,
+                    self.worker_states
+                        .get(&WorkerKind::Transfer)
+                        .cloned()
+                        .unwrap_or_default()
+                        .health(),
+                ),
+            ),
+            (
+                WorkerKind::Synthesizer,
+                SynthesizerWorker.tick(
+                    db,
+                    self.worker_states
+                        .get(&WorkerKind::Synthesizer)
+                        .cloned()
+                        .unwrap_or_default()
+                        .health(),
+                ),
+            ),
+            (
+                WorkerKind::Retention,
+                RetentionWorker.tick(
+                    db,
+                    self.worker_states
+                        .get(&WorkerKind::Retention)
+                        .cloned()
+                        .unwrap_or_default()
+                        .health(),
+                ),
+            ),
+            (
+                WorkerKind::WorldModel,
+                WorldModelWorker.tick(
+                    db,
+                    &self.last_wm_delta,
+                    grounded_failure_breakdown,
+                    self.worker_states
+                        .get(&WorkerKind::WorldModel)
+                        .cloned()
+                        .unwrap_or_default()
+                        .health(),
+                ),
+            ),
+        ];
+
+        for (worker, result) in worker_results {
+            match result {
+                Ok(snapshot) => {
+                    let state = self.worker_states.entry(worker).or_default();
+                    state.note_tick();
+                    if !snapshot.proposals.is_empty()
+                        || !snapshot.signals.is_empty()
+                        || snapshot.backlog.pending > 0
+                        || snapshot.backlog.running > 0
+                    {
+                        state.note_useful_output();
+                    }
+                    snapshots.push(snapshot);
+                }
+                Err(err) => {
+                    self.worker_states
+                        .entry(worker)
+                        .or_default()
+                        .note_failure(&err.to_string());
+                }
+            }
+        }
+        snapshots.sort_by_key(|snapshot| snapshot.worker);
+        Ok(snapshots)
+    }
+
+    fn collect_worker_proposals(&self, snapshots: &[WorkerSnapshot]) -> Vec<WorkerProposal> {
+        let mut proposals = snapshots
+            .iter()
+            .flat_map(|snapshot| snapshot.proposals.iter().cloned())
+            .collect::<Vec<_>>();
+        proposals.sort_by(|a, b| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.worker.as_str().cmp(b.worker.as_str()))
+                .then_with(|| a.action.cmp(&b.action))
+        });
+        proposals
+    }
+
+    fn resolve_competition(
+        &self,
+        db: &Db,
+        proposals: &[WorkerProposal],
+        batch_size: usize,
+    ) -> Value {
+        let mut by_worker = serde_json::Map::new();
+        let truth_gate = self.learning_truth_gate(db).ok();
+        let frontier = self.frontier_quality(db).ok();
+        for worker in worker_kinds() {
+            let mut candidates = proposals
+                .iter()
+                .filter(|proposal| proposal.worker == worker)
+                .cloned()
+                .collect::<Vec<_>>();
+            candidates.sort_by(|a, b| {
+                b.priority
+                    .partial_cmp(&a.priority)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.action.cmp(&b.action))
+            });
+            let budget = runtime_worker_budget(
+                worker,
+                batch_size,
+                &candidates,
+                truth_gate.as_ref(),
+                frontier.as_ref(),
+            );
+            let selected = candidates
+                .into_iter()
+                .take(budget.max_commits)
+                .map(|proposal| {
+                    json!({
+                        "action": proposal.action,
+                        "priority": round3(proposal.priority),
+                        "payload": proposal.payload,
+                    })
+                })
+                .collect::<Vec<_>>();
+            by_worker.insert(
+                worker.as_str().to_string(),
+                json!({
+                    "budget": budget,
+                    "selected": selected,
+                }),
+            );
+        }
+        Value::Object(by_worker)
+    }
+
+    fn commit_effects(
+        &mut self,
+        db: &Db,
+        snapshots: &[WorkerSnapshot],
+        resolution: &Value,
+    ) -> Result<()> {
+        self.last_worker_snapshots = snapshots.to_vec();
+        self.last_worker_resolution = resolution.clone();
+        let supervision = json!({
+            "generated_at": Utc::now().to_rfc3339(),
+            "workers": snapshots,
+            "resolution": resolution,
+            "status": snapshots.iter().map(|snapshot| {
+                json!({
+                    "worker": snapshot.worker.as_str(),
+                    "status": snapshot.health.status,
+                    "consecutive_failures": snapshot.health.consecutive_failures,
+                    "last_tick_at": snapshot.health.last_tick_at,
+                    "last_useful_output_at": snapshot.health.last_useful_output_at,
+                    "pending": snapshot.backlog.pending,
+                    "running": snapshot.backlog.running,
+                    "blocked": snapshot.backlog.blocked,
+                    "coverage": snapshot.backlog.coverage,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        let repo = LearningRepo::new(db);
+        repo.save_snapshot("worker_supervision", &supervision)?;
+        repo.save_snapshot("frontier_quality", &self.frontier_quality(db)?)?;
+        repo.save_snapshot("agi_roadmap_status", &self.agi_roadmap_status(db)?)?;
+        Ok(())
+    }
+
+    fn compact_pending_learning_queue(&self, db: &Db) -> Result<usize> {
+        let repo = LearningRepo::new(db);
+        let pending = repo.pending_learning_tasks(4096)?;
+        if pending.len() < 2 {
+            return Ok(0);
+        }
+
+        let window = execution_quota_window(db, 256)?;
+        let failed_canonicals = failed_canonical_quarantine_window(db, 120, 4)?;
+        let mut kept_sensitive = Vec::<sare_memory::LearningTask>::new();
+        let mut stale_keys = Vec::<String>::new();
+
+        for task in pending {
+            if !replay_sensitive_source(&task.source_kind) {
+                continue;
+            }
+            let canonical = canonical_replay_label(&task.domain, &task.expression);
+            let family = expression_replay_family(&task.domain, &task.expression);
+            let blocked_by_history = maintenance_task_blocked(&task, &window, &failed_canonicals);
+            let duplicate_pending = kept_sensitive.iter().any(|kept| {
+                canonical_replay_label(&kept.domain, &kept.expression) == canonical
+                    || (expression_replay_family(&kept.domain, &kept.expression) == family
+                        && semantic_similarity_for_texts(&kept.expression, &task.expression)
+                            >= 0.92)
+                    || ((kept.domain == task.domain || kept.source_kind == task.source_kind)
+                        && semantic_similarity_for_texts(&kept.expression, &task.expression)
+                            >= 0.95)
+            });
+            if blocked_by_history || duplicate_pending {
+                stale_keys.push(task.task_key.clone());
+            } else {
+                kept_sensitive.push(task);
+            }
+        }
+
+        if stale_keys.is_empty() {
+            return Ok(0);
+        }
+
+        repo.set_learning_tasks_status(&stale_keys, "obsolete")?;
+        Ok(stale_keys.len())
+    }
+
+    fn apply_policy_pause_escape_hatch(
+        &mut self,
+        db: &Db,
+        resolution: &mut Value,
+        batch_size: usize,
+        compacted_pending: usize,
+    ) -> Result<()> {
+        if self.worker_action_selected(resolution, WorkerKind::Learner, "execute_cycle_batch") {
+            return Ok(());
+        }
+
+        let repo = LearningRepo::new(db);
+        let queue = repo.task_queue_summary()?;
+        if queue.pending <= 0 {
+            self.policy_pause_streak = 0;
+            return Ok(());
+        }
+
+        self.policy_pause_streak += 1;
+        let queue_small = queue.pending <= (batch_size.max(1) as i64 * 3);
+        let escape_threshold = if compacted_pending > 0 || queue_small { 2 } else { 3 };
+        if self.policy_pause_streak < escape_threshold {
+            return Ok(());
+        }
+
+        let candidate = self
+            .apply_execution_quotas(
+                db,
+                repo.pending_learning_tasks((batch_size.max(1) * 8) as i64)?,
+                1,
+            )?
+            .into_iter()
+            .next();
+        let Some(candidate) = candidate else {
+            return Ok(());
+        };
+
+        let Some(worker) = resolution
+            .get_mut(WorkerKind::Learner.as_str())
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(());
+        };
+        let Some(selected) = worker.get_mut("selected").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        selected.push(json!({
+            "action": "execute_cycle_batch",
+            "priority": 0.501,
+            "payload": {
+                "forced_novelty_escape": true,
+                "policy_pause_streak": self.policy_pause_streak,
+                "escape_threshold": escape_threshold,
+                "compacted_pending": compacted_pending,
+                "candidate_task_key": candidate.task_key,
+                "candidate_domain": candidate.domain,
+                "candidate_source_kind": candidate.source_kind,
+            }
+        }));
+        Ok(())
+    }
+
+    fn worker_action_selected(&self, resolution: &Value, worker: WorkerKind, action: &str) -> bool {
+        resolution
+            .get(worker.as_str())
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .map(|selected| {
+                selected.iter().any(|entry| {
+                    entry
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(|candidate| candidate == action)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn set_workspace_focus(&mut self, db: &Db, focus: Option<WorkspaceFocus>) -> Result<()> {
         self.workspace_focus = focus.clone();
-        LearningRepo::new(db).save_snapshot(
+        let repo = LearningRepo::new(db);
+        repo.save_snapshot(
             "workspace_focus",
             &match focus {
                 Some(focus) => serde_json::to_value(focus)?,
                 None => Value::Null,
             },
         )?;
+        let recent = self.recent_workspace_winners(db, 12)?;
+        repo.save_snapshot("workspace_focus_history", &serde_json::to_value(recent)?)?;
         Ok(())
     }
 
@@ -393,7 +855,7 @@ impl Orchestrator {
         self.plan_weak_domain_artifacts(db, items)?;
         let report = self.solve_loop.run_batch(db, items)?;
         let grounded_failure_breakdown = grounded_failure_breakdown(&report);
-        self.persist_learning_state(db, &report)?;
+        self.persist_learning_state(db, &report, true)?;
         LearningRepo::new(db).save_snapshot(
             "grounded_failure_breakdown",
             &serde_json::to_value(&grounded_failure_breakdown)?,
@@ -420,9 +882,14 @@ impl Orchestrator {
         limit: usize,
         write_snapshot: bool,
         seed_maintenance: bool,
+        allow_acquisition_refresh: bool,
+        retention_enabled: bool,
+        execution_enabled: bool,
     ) -> Result<LearnCycleReport> {
         self.upsert_status(db, "running", true, json!({"phase": "task_queue"}))?;
-        self.plan_weak_domain_artifacts(db, &[])?;
+        if allow_acquisition_refresh {
+            self.plan_weak_domain_artifacts(db, &[])?;
+        }
         let repo = LearningRepo::new(db);
         if seed_maintenance {
             self.maybe_seed_maintenance_tasks(db, None)?;
@@ -435,6 +902,16 @@ impl Orchestrator {
                     "purged": purged,
                     "status": "obsolete",
                     "reason": "stale_thin_symbolic_cleanup",
+                }),
+            )?;
+        }
+        let replay_backpressure = self.apply_execution_backpressure(db)?;
+        if replay_backpressure > 0 {
+            repo.save_snapshot(
+                "execution_backpressure",
+                &json!({
+                    "obsoleted": replay_backpressure,
+                    "reason": "hot_replay_family_cleanup",
                 }),
             )?;
         }
@@ -472,6 +949,25 @@ impl Orchestrator {
                 )
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        if !execution_enabled {
+            self.upsert_status(
+                db,
+                "running",
+                true,
+                json!({
+                    "phase": "policy_pause",
+                    "focus_domains": curriculum.focus_domains,
+                    "lane_targets": curriculum.lane_targets,
+                    "lane_distribution": curriculum.lane_distribution,
+                    "queue_items": 0,
+                    "solves_attempted": 0,
+                    "solves_succeeded": 0,
+                    "learner_paused": true,
+                }),
+            )?;
+            return Ok(empty_learn_cycle_report());
+        }
+        tasks = self.apply_execution_quotas(db, tasks, limit)?;
         let task_keys: Vec<String> = tasks.iter().map(|task| task.task_key.clone()).collect();
         repo.set_learning_tasks_status(&task_keys, "running")?;
         let items: Vec<SolveItem> = tasks.iter().cloned().map(task_to_solve_item).collect();
@@ -483,7 +979,7 @@ impl Orchestrator {
             }
         };
         let grounded_failure_breakdown = grounded_failure_breakdown(&report);
-        self.persist_learning_state(db, &report)?;
+        self.persist_learning_state(db, &report, retention_enabled)?;
         repo.save_snapshot(
             "grounded_failure_breakdown",
             &serde_json::to_value(&grounded_failure_breakdown)?,
@@ -565,6 +1061,167 @@ impl Orchestrator {
             }),
         )?;
         Ok(report)
+    }
+
+    fn apply_execution_quotas(
+        &self,
+        db: &Db,
+        tasks: Vec<sare_memory::LearningTask>,
+        limit: usize,
+    ) -> Result<Vec<sare_memory::LearningTask>> {
+        if tasks.is_empty() || limit == 0 {
+            return Ok(tasks);
+        }
+        let window = execution_quota_window(db, 256)?;
+        let failed_canonicals = failed_canonical_quarantine_window(db, 120, 4)?;
+        if window.total_solved == 0 {
+            return Ok(tasks
+                .into_iter()
+                .filter(|task| {
+                    !failed_canonicals
+                        .contains(&canonical_replay_label(&task.domain, &task.expression))
+                })
+                .take(limit)
+                .collect());
+        }
+
+        let abstraction_repo = AbstractionRepo::new(db);
+        let mut abstraction_reuse = HashMap::<String, u64>::new();
+        let mut classified = Vec::new();
+        for task in tasks {
+            let lane = if is_repair_execution_task(&task) {
+                ExecutionLane::Repair
+            } else if is_exploit_execution_task(
+                &task,
+                &window,
+                &abstraction_repo,
+                &mut abstraction_reuse,
+            )? {
+                ExecutionLane::Exploit
+            } else if is_novel_execution_task(
+                &task,
+                &window,
+                &abstraction_repo,
+                &mut abstraction_reuse,
+            )? {
+                ExecutionLane::Novelty
+            } else {
+                ExecutionLane::Novelty
+            };
+            classified.push((task, lane));
+        }
+
+        let novelty_floor = limit.min((limit / 3).max(2));
+        let mut selected = Vec::new();
+        let mut selected_lanes = Vec::new();
+        let mut used = vec![false; classified.len()];
+        for lane in [
+            ExecutionLane::Repair,
+            ExecutionLane::Novelty,
+            ExecutionLane::Exploit,
+        ] {
+            if selected.len() >= limit {
+                break;
+            }
+            if let Some((idx, (task, _))) = classified.iter().enumerate().find(|(idx, (task, candidate_lane))| {
+                !used[*idx]
+                    && *candidate_lane == lane
+                    && !execution_quota_blocks_task(
+                        task,
+                        &selected,
+                        &window,
+                        &failed_canonicals,
+                        limit,
+                    )
+            }) {
+                selected.push(task.clone());
+                selected_lanes.push(lane);
+                used[idx] = true;
+            }
+        }
+        for (idx, (task, lane)) in classified.into_iter().enumerate() {
+            if selected.len() >= limit {
+                break;
+            }
+            if used[idx] {
+                continue;
+            }
+            if lane == ExecutionLane::Novelty
+                && selected_lanes
+                    .iter()
+                    .filter(|selected_lane| **selected_lane == ExecutionLane::Novelty)
+                    .count()
+                    >= novelty_floor
+            {
+                continue;
+            }
+            if execution_quota_blocks_task(&task, &selected, &window, &failed_canonicals, limit) {
+                continue;
+            }
+            selected.push(task);
+            selected_lanes.push(lane);
+        }
+
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(selected)
+    }
+
+    fn apply_execution_backpressure(&self, db: &Db) -> Result<usize> {
+        let window = execution_quota_window(db, 256)?;
+        let failed_canonicals = failed_canonical_quarantine_window(db, 120, 4)?;
+        if window.total_solved == 0 && failed_canonicals.is_empty() {
+            return Ok(0);
+        }
+        let repo = LearningRepo::new(db);
+        let pending = repo.pending_learning_tasks(4096)?;
+        let total = window.total_solved.max(1) as f64;
+        let stale_keys = pending
+            .into_iter()
+            .filter(|task| replay_sensitive_source(&task.source_kind))
+            .filter(|task| {
+                let domain_share = ratio(
+                    window.domain_counts.get(&task.domain).copied().unwrap_or(0) as f64,
+                    total,
+                );
+                let source_share = ratio(
+                    window
+                        .source_counts
+                        .get(&task.source_kind)
+                        .copied()
+                        .unwrap_or(0) as f64,
+                    total,
+                );
+                let family = expression_replay_family(&task.domain, &task.expression);
+                let family_recent = window.family_counts.get(&family).copied().unwrap_or(0);
+                let canonical = canonical_replay_label(&task.domain, &task.expression);
+                let canonical_recent = window
+                    .canonical_counts
+                    .get(&canonical)
+                    .copied()
+                    .unwrap_or(0);
+                failed_canonicals.contains(&canonical)
+                    || canonical_recent >= 3
+                    || family_recent >= 4
+                    || (task.source_kind == "failure_replay" && source_share >= 0.08)
+                    || (domain_share >= 0.45
+                        && task_transfer_distance(task) != Some("far")
+                        && semantic_execution_blocked(task, &[], &window))
+            })
+            .map(|task| task.task_key)
+            .collect::<Vec<_>>();
+        if stale_keys.is_empty() {
+            return Ok(0);
+        }
+        repo.mark_learning_tasks_obsolete(
+            &stale_keys,
+            &json!({
+                "reason": "execution_backpressure_hot_replay",
+                "source": "orchestrator",
+            }),
+        )?;
+        Ok(stale_keys.len())
     }
 
     fn compute_information_value(
@@ -659,7 +1316,7 @@ impl Orchestrator {
     }
 
     pub fn run_task_queue_cycle(&mut self, db: &Db, limit: usize) -> Result<LearnCycleReport> {
-        self.run_task_queue_cycle_internal(db, limit, true, true)
+        self.run_task_queue_cycle_internal(db, limit, true, true, true, true, true)
     }
 
     pub fn status(&self, db: &Db) -> Result<RuntimeStatus> {
@@ -712,6 +1369,12 @@ impl Orchestrator {
             "goal_setter": self.goal_setter.status_json(),
             "affective": self.affective.stats(),
             "workspace_focus": self.workspace_focus,
+            "recent_workspace_winners": self.recent_workspace_winners(db, 12)?,
+            "generalization": self.generalization_snapshot(db)?,
+            "worker_status": self.last_worker_snapshots,
+            "worker_resolution": self.last_worker_resolution,
+            "frontier_quality": self.frontier_quality(db)?,
+            "agi_roadmap_status": self.agi_roadmap_status(db)?,
             "transfer_runtime": {
                 "attempts": transfer.runtime_transfer_attempts,
                 "successes": transfer.runtime_transfer_successes,
@@ -811,6 +1474,8 @@ impl Orchestrator {
             "goal_setter": self.goal_setter.status_json(),
             "affective": self.affective.stats(),
             "workspace_focus": self.workspace_focus,
+            "recent_workspace_winners": self.recent_workspace_winners(db, 12)?,
+            "generalization": self.generalization_snapshot(db)?,
             "heldout_pass_rate": heldout_pass_rate,
             "transfer": {
                 "runtime": transfer,
@@ -835,17 +1500,29 @@ impl Orchestrator {
         let transfer = self.verified_transfer_quality(db)?;
         let grounded = self.grounded_learning_score(db)?;
         let replay = self.repeated_expression_leak(db)?;
+        let replay_window = replay_window_report(&execution_quota_window(db, 256)?);
+        let unique = self.unique_evidence_score(db)?;
         let symbolic = self.symbolic_dominance_score(db, &replay)?;
 
-        let replay_blocked = replay.score >= 0.55 || replay.max_repeat >= 6;
+        let broad_window = unique.recent_events >= 24;
+        let replay_blocked = replay.score >= 0.55
+            || replay.max_repeat >= 6
+            || (broad_window && unique.canonical_monoculture_share >= 0.18);
+        let monoculture_blocked = broad_window
+            && (unique.domain_monoculture_share >= 0.60
+                || unique.source_monoculture_share >= 0.70
+                || unique.score < 0.34);
         let symbolic_blocked = symbolic.score >= 0.68 && replay.hotspot_count > 0;
-        let enough_generalization = transfer.score >= 0.35 || grounded.score >= 0.55;
+        let enough_generalization =
+            (transfer.score >= 0.35 || grounded.score >= 0.55) && unique.unique_seed_ratio >= 0.20;
 
-        let passed = !replay_blocked && !symbolic_blocked && enough_generalization;
-        let score = (((1.0 - replay.score) * 0.35)
-            + (transfer.score * 0.25)
-            + (grounded.score * 0.25)
-            + ((1.0 - symbolic.score) * 0.15))
+        let passed =
+            !replay_blocked && !monoculture_blocked && !symbolic_blocked && enough_generalization;
+        let score = (((1.0 - replay.score) * 0.28)
+            + (unique.score * 0.22)
+            + (transfer.score * 0.20)
+            + (grounded.score * 0.18)
+            + ((1.0 - symbolic.score) * 0.12))
             * 100.0;
 
         let mut reasons = Vec::new();
@@ -853,6 +1530,14 @@ impl Orchestrator {
             reasons.push(format!(
                 "high repeat leakage: {} hotspots, max {}x replay",
                 replay.hotspot_count, replay.max_repeat
+            ));
+        }
+        if monoculture_blocked {
+            reasons.push(format!(
+                "recent learning is too concentrated (domain {:.0}%, source {:.0}%, top seed {:.0}%)",
+                unique.domain_monoculture_share * 100.0,
+                unique.source_monoculture_share * 100.0,
+                unique.canonical_monoculture_share * 100.0
             ));
         }
         if symbolic_blocked {
@@ -877,7 +1562,7 @@ impl Orchestrator {
             passed,
             status: if passed {
                 "trusted".into()
-            } else if replay_blocked || symbolic_blocked {
+            } else if replay_blocked || symbolic_blocked || monoculture_blocked {
                 "blocked".into()
             } else {
                 "monitor".into()
@@ -885,6 +1570,8 @@ impl Orchestrator {
             score: round2(score),
             reasons,
             repeated_expression_leak: replay,
+            replay_window,
+            unique_evidence: unique,
             verified_transfer: transfer,
             grounded_learning: grounded,
             symbolic_dominance: symbolic,
@@ -896,7 +1583,7 @@ impl Orchestrator {
         let mut counts: HashMap<String, RepeatedExpressionHotspot> = HashMap::new();
 
         for episode in episodes {
-            let normalized = normalize_expression(&episode.problem);
+            let normalized = canonical_replay_expression(&episode.problem);
             if normalized.is_empty() {
                 continue;
             }
@@ -959,6 +1646,107 @@ impl Orchestrator {
             max_repeat,
             score: round3(score.clamp(0.0, 1.0)),
             top_hotspots: hotspots,
+        })
+    }
+
+    fn unique_evidence_score(&self, db: &Db) -> Result<UniqueEvidenceReport> {
+        let episodes = recent_episode_window(db, 160)?;
+        let mut canonical_counts = HashMap::<String, usize>::new();
+        let mut domain_counts = HashMap::<String, usize>::new();
+        let mut source_counts = HashMap::<String, usize>::new();
+        let mut unique_canonical = HashSet::<String>::new();
+        let mut unique_domains = HashSet::<String>::new();
+        let mut unique_sources = HashSet::<String>::new();
+
+        for episode in &episodes {
+            let canonical = canonical_replay_expression(&episode.problem);
+            if canonical.is_empty() {
+                continue;
+            }
+            *canonical_counts.entry(canonical.clone()).or_default() += 1;
+            *domain_counts.entry(episode.domain.clone()).or_default() += 1;
+            let source_kind = episode_source_kind(episode);
+            *source_counts.entry(source_kind.clone()).or_default() += 1;
+            unique_canonical.insert(canonical);
+            unique_domains.insert(episode.domain.clone());
+            unique_sources.insert(source_kind);
+        }
+
+        let recent_events = episodes.len();
+        let unique_seed_ratio = ratio(unique_canonical.len() as f64, recent_events as f64);
+        let canonical_monoculture_share = ratio(
+            canonical_counts.values().copied().max().unwrap_or(0) as f64,
+            recent_events as f64,
+        );
+        let domain_monoculture_share = ratio(
+            domain_counts.values().copied().max().unwrap_or(0) as f64,
+            recent_events as f64,
+        );
+        let source_monoculture_share = ratio(
+            source_counts.values().copied().max().unwrap_or(0) as f64,
+            recent_events as f64,
+        );
+
+        let unique_abstractions_reused: i64 = db.conn().query_row(
+            "SELECT COUNT(DISTINCT abstraction_id)
+             FROM prediction_ledger
+             WHERE solved = 1 AND abstraction_id IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let unique_transfer_pairs: i64 = db.conn().query_row(
+            "SELECT COUNT(*)
+             FROM (
+                 SELECT DISTINCT source_domain, target_domain
+                 FROM transfer_events
+                 WHERE verified = 1
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        let verified_transfer_total: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM transfer_opportunities WHERE status = 'verified'",
+            [],
+            |row| row.get(0),
+        )?;
+        let verified_far_transfer: i64 = db.conn().query_row(
+            "SELECT COUNT(*)
+             FROM transfer_opportunities
+             WHERE status = 'verified' AND distance = 'Far'",
+            [],
+            |row| row.get(0),
+        )?;
+        let far_transfer_ratio =
+            ratio(verified_far_transfer as f64, verified_transfer_total as f64);
+        let domain_diversity = ratio(unique_domains.len() as f64, 8.0);
+        let source_diversity = ratio(unique_sources.len() as f64, 6.0);
+        let transfer_pair_diversity = ratio(unique_transfer_pairs as f64, 12.0);
+        let abstraction_reuse_diversity = ratio(unique_abstractions_reused as f64, 8.0);
+        let monoculture_penalty = (domain_monoculture_share * 0.45)
+            + (source_monoculture_share * 0.30)
+            + (canonical_monoculture_share * 0.25);
+        let score = ((unique_seed_ratio * 0.35)
+            + (domain_diversity * 0.15)
+            + (source_diversity * 0.10)
+            + (transfer_pair_diversity * 0.15)
+            + (abstraction_reuse_diversity * 0.15)
+            + (far_transfer_ratio * 0.10)
+            - (monoculture_penalty * 0.35))
+            .clamp(0.0, 1.0);
+
+        Ok(UniqueEvidenceReport {
+            recent_events,
+            unique_canonical_seeds: unique_canonical.len(),
+            unique_seed_ratio: round3(unique_seed_ratio),
+            unique_domains: unique_domains.len(),
+            unique_sources: unique_sources.len(),
+            unique_transfer_pairs: unique_transfer_pairs.max(0) as usize,
+            unique_abstractions_reused: unique_abstractions_reused.max(0) as usize,
+            far_transfer_ratio: round3(far_transfer_ratio),
+            canonical_monoculture_share: round3(canonical_monoculture_share),
+            domain_monoculture_share: round3(domain_monoculture_share),
+            source_monoculture_share: round3(source_monoculture_share),
+            score: round3(score),
         })
     }
 
@@ -1202,6 +1990,9 @@ impl Orchestrator {
         Ok(json!({
             "runtime": status,
             "brain": brain,
+            "generalization": self.generalization_snapshot(db)?,
+            "frontier_quality": self.frontier_quality(db)?,
+            "agi_roadmap_status": self.agi_roadmap_status(db)?,
             "learning_live": live,
             "learning_audit": audit,
             "source_reuse": audit.get("source_reuse").cloned().unwrap_or(Value::Array(vec![])),
@@ -1322,6 +2113,11 @@ impl Orchestrator {
             generated_at: Utc::now(),
             runtime: truth.status.clone(),
             truth,
+            generalization: self.generalization_snapshot(db)?,
+            worker_status: self.last_worker_snapshots.clone(),
+            frontier_quality: self.frontier_quality(db)?,
+            agi_roadmap_status: self.agi_roadmap_status(db)?,
+            recent_workspace_winners: self.recent_workspace_winners(db, 12)?,
             memory_systems,
             homeostasis: self.homeostasis.to_state(),
             dopamine: self.dopamine.to_state(),
@@ -1329,6 +2125,244 @@ impl Orchestrator {
             overnight_delta,
             last_cycle,
         })
+    }
+
+    fn generalization_snapshot(&self, db: &Db) -> Result<Value> {
+        let repo = AbstractionRepo::new(db);
+        let status_rows = [
+            AbstractionStatus::Candidate,
+            AbstractionStatus::EvalVerified,
+            AbstractionStatus::TransferQueued,
+            AbstractionStatus::TransferVerified,
+            AbstractionStatus::Active,
+            AbstractionStatus::Decayed,
+            AbstractionStatus::Rejected,
+        ];
+        let mut abstraction_counts = serde_json::Map::new();
+        for status in status_rows {
+            let key = abstraction_status_key(&status);
+            let count = repo.by_status(status, 10_000)?.len();
+            abstraction_counts.insert(key.to_string(), json!(count));
+        }
+        let active = repo
+            .active(8)?
+            .into_iter()
+            .map(|record| {
+                json!({
+                    "id": record.id,
+                    "kind": record.kind,
+                    "status": record.status,
+                    "domain": record.domain,
+                    "representation_family": record.representation_family,
+                    "confidence": round3(record.confidence),
+                    "support_count": record.support_count,
+                    "reuse_count": record.reuse_count,
+                    "transfer_pass_rate": round3(record.transfer_pass_rate),
+                    "retention_pass_rate": round3(record.retention_pass_rate),
+                })
+            })
+            .collect::<Vec<_>>();
+        let pending_transfer = repo.pending_transfer(8)?;
+        let pending_transfer_count = pending_transfer.len();
+        let transfer_counts = transfer_opportunity_status_counts(db)?;
+        let transfer_by_distance = transfer_opportunity_distance_counts(db)?;
+        let verified_transfer_pairs = verified_transfer_pair_count(db)?;
+        let prediction_summary = prediction_ledger_summary(db)?;
+        let task_flow = abstraction_transfer_task_flow(db)?;
+        let active_by_domain = active_abstraction_domain_counts(db)?;
+        let eval_verified = abstraction_counts
+            .get("eval_verified")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let transfer_verified = abstraction_counts
+            .get("transfer_verified")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let active_count = abstraction_counts
+            .get("active")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let health_score = ((eval_verified as f64 * 0.2)
+            + (transfer_verified as f64 * 0.35)
+            + (active_count as f64 * 0.45))
+            / ((eval_verified + transfer_verified + active_count).max(1) as f64);
+
+        Ok(json!({
+            "abstractions": {
+                "by_status": Value::Object(abstraction_counts.clone()),
+                "active": active,
+            },
+            "transfer_opportunities": {
+                "by_status": transfer_counts,
+                "by_distance": transfer_by_distance,
+                "verified_transfer_pairs": verified_transfer_pairs,
+                "pending": pending_transfer.iter().map(|op| {
+                    json!({
+                        "id": op.id,
+                        "abstraction_id": op.abstraction_id,
+                        "source_domain": op.source_domain,
+                        "target_domain": op.target_domain,
+                        "target_representation_family": op.target_representation_family,
+                        "distance": op.distance,
+                        "confidence": round3(op.confidence),
+                        "generated_from": op.generated_from,
+                    })
+                }).collect::<Vec<_>>(),
+            },
+            "prediction_ledger": prediction_summary,
+            "task_flow": task_flow,
+            "active_by_domain": active_by_domain,
+            "generalization_health": {
+                "candidate_count": abstraction_counts.get("candidate").and_then(Value::as_u64).unwrap_or(0),
+                "eval_verified_count": eval_verified,
+                "transfer_queued_count": abstraction_counts.get("transfer_queued").and_then(Value::as_u64).unwrap_or(0),
+                "transfer_verified_count": transfer_verified,
+                "active_count": active_count,
+                "pending_transfer_count": pending_transfer_count,
+                "score": round3(health_score.clamp(0.0, 1.0)),
+            },
+        }))
+    }
+
+    fn frontier_quality(&self, db: &Db) -> Result<Value> {
+        let truth_gate = self.learning_truth_gate(db)?;
+        let recent = recent_episode_window(db, 160)?;
+        let unique_seeds = recent
+            .iter()
+            .map(|episode| canonical_replay_expression(&episode.problem))
+            .collect::<HashSet<_>>()
+            .len();
+        let unique_domains = recent
+            .iter()
+            .map(|episode| episode.domain.clone())
+            .collect::<HashSet<_>>()
+            .len();
+        let active_by_domain = active_abstraction_domain_counts(db)?;
+        let verified_pairs = verified_transfer_pair_count(db)?;
+        let far_transfer_count = verified_transfer_distance_count(db, "Far")?;
+        Ok(json!({
+            "unique_solved_seeds": unique_seeds,
+            "recent_domain_spread": unique_domains,
+            "verified_transfer_pairs": verified_pairs,
+            "far_transfer_count": far_transfer_count,
+            "duplicate_ratio": truth_gate.repeated_expression_leak.duplicate_ratio,
+            "hotspot_count": truth_gate.repeated_expression_leak.hotspot_count,
+            "active_abstractions_by_domain": active_by_domain,
+            "unique_evidence": truth_gate.unique_evidence,
+        }))
+    }
+
+    fn agi_roadmap_status(&self, db: &Db) -> Result<Value> {
+        let truth_gate = self.learning_truth_gate(db)?;
+        let frontier = self.frontier_quality(db)?;
+        let active_by_domain = frontier
+            .get("active_abstractions_by_domain")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let active_domain_count = active_by_domain.len();
+        let worker_status = self
+            .last_worker_snapshots
+            .iter()
+            .map(|snapshot| {
+                json!({
+                    "worker": snapshot.worker.as_str(),
+                    "status": snapshot.health.status,
+                    "stalled": snapshot.health.stalled,
+                    "last_useful_output_at": snapshot.health.last_useful_output_at,
+                })
+            })
+            .collect::<Vec<_>>();
+        let healthy_workers = self
+            .last_worker_snapshots
+            .iter()
+            .filter(|snapshot| snapshot.health.status != "degraded")
+            .count();
+        let total_workers = self.last_worker_snapshots.len().max(1);
+        let stage1 =
+            ((truth_gate.score / 100.0) * 0.65) + (truth_gate.unique_evidence.score * 0.35);
+        let stage2 = ratio(healthy_workers as f64, total_workers as f64);
+        let stage3 = (((frontier
+            .get("verified_transfer_pairs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as f64
+            / 12.0)
+            .min(1.0))
+            * 0.4)
+            + (((frontier
+                .get("far_transfer_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as f64
+                / 6.0)
+                .min(1.0))
+                * 0.3)
+            + ((active_domain_count as f64 / 5.0).min(1.0) * 0.3);
+        let stages = vec![
+            roadmap_stage(
+                "trustworthy_learning",
+                stage1,
+                truth_gate.passed,
+                truth_gate.reasons.clone(),
+                "Reduce duplicate ratio and clear the truth gate without monoculture.",
+            ),
+            roadmap_stage(
+                "independent_loops",
+                stage2,
+                healthy_workers == total_workers,
+                self.last_worker_snapshots
+                    .iter()
+                    .filter(|snapshot| snapshot.health.status == "degraded")
+                    .map(|snapshot| format!("{} worker degraded", snapshot.worker.as_str()))
+                    .collect(),
+                "Keep all workers healthy long enough that no single subsystem can stall the runtime.",
+            ),
+            roadmap_stage(
+                "world_model_centered",
+                stage3,
+                active_domain_count >= 3,
+                vec![
+                    "active abstractions are still too concentrated".into(),
+                    "world-model revisions are not yet the main driver of curriculum".into(),
+                ],
+                "Broaden active abstractions and far transfer so world-model repair competes with exploitation.",
+            ),
+            roadmap_stage(
+                "long_horizon_agency",
+                0.18,
+                false,
+                vec![
+                    "no persistent subgoal tree".into(),
+                    "no competence-boundary scheduler".into(),
+                ],
+                "Add durable multi-cycle goals, blockers, and competence-aware planning.",
+            ),
+            roadmap_stage(
+                "human_mind_gap_tracking",
+                0.12,
+                false,
+                vec![
+                    "no rich perception".into(),
+                    "no embodied loop".into(),
+                    "no broad open-world common sense".into(),
+                ],
+                "Keep the remaining gaps explicit instead of over-claiming AGI or human-like cognition.",
+            ),
+        ];
+        Ok(json!({
+            "stages": stages,
+            "worker_status": worker_status,
+            "overall_score": round3((stage1 * 0.35) + (stage2 * 0.25) + (stage3 * 0.25) + 0.15),
+        }))
+    }
+
+    fn recent_workspace_winners(&self, db: &Db, limit: usize) -> Result<Vec<WorkspaceFocus>> {
+        let mut winners: Vec<_> = LearningRepo::new(db)
+            .recent_snapshots("workspace_focus", limit as i64)?
+            .into_iter()
+            .filter_map(|snapshot| serde_json::from_value::<WorkspaceFocus>(snapshot.payload).ok())
+            .collect();
+        winners.reverse();
+        Ok(winners)
     }
 
     fn refresh_self_model_cache(&mut self, db: &Db, now: chrono::DateTime<Utc>) -> Result<()> {
@@ -1343,12 +2377,7 @@ impl Orchestrator {
 
     pub fn sleep_cycle(&mut self, db: &Db) -> Result<()> {
         let consolidation = Consolidator.run(db)?;
-        let mut semantic_index = EmbeddingsIndex::load(db)?;
-        let semantic_docs = semantic_index.rebuild_from_memory(db, 5_000)?;
-        semantic_index.save(db)?;
-        let latent_memory = LatentMemory::rebuild_from_memory(db, 512)?;
-        LearningRepo::new(db)
-            .save_snapshot("latent_memory", &serde_json::to_value(&latent_memory)?)?;
+        let (semantic_index, semantic_docs, latent_memory) = self.refresh_memory_indices(db)?;
         self.homeostasis.on_sleep_cycle();
         self.homeostasis.persist(db)?;
         self.dopamine.persist(db)?;
@@ -1367,6 +2396,35 @@ impl Orchestrator {
             }),
         )?;
         Ok(())
+    }
+
+    fn refresh_memory_indices(
+        &mut self,
+        db: &Db,
+    ) -> Result<(EmbeddingsIndex, usize, LatentMemory)> {
+        let mut semantic_index = EmbeddingsIndex::load(db)?;
+        let changed_docs = semantic_index.refresh_from_memory(db, 5_000)?;
+        if semantic_index.is_empty() || changed_docs > 0 || semantic_index.total_docs() == 0 {
+            semantic_index.save(db)?;
+        }
+
+        let latent_memory = if changed_docs > 0 {
+            let latent = LatentMemory::rebuild_from_memory(db, 512)?;
+            LearningRepo::new(db)
+                .save_snapshot("latent_memory", &serde_json::to_value(&latent)?)?;
+            latent
+        } else {
+            let latent = LatentMemory::load(db)?;
+            if latent.prototypes.is_empty() {
+                let rebuilt = LatentMemory::rebuild_from_memory(db, 512)?;
+                LearningRepo::new(db)
+                    .save_snapshot("latent_memory", &serde_json::to_value(&rebuilt)?)?;
+                rebuilt
+            } else {
+                latent
+            }
+        };
+        Ok((semantic_index, changed_docs, latent_memory))
     }
 
     pub fn run_cycle(&mut self, db: &Db, batch_size: usize) -> Result<BrainSnapshot> {
@@ -1391,14 +2449,16 @@ impl Orchestrator {
             self.cached_self_model = SelfModelEngine::load_latest(db)?;
         }
 
-        if let Ok(rates) = LearningRepo::new(db).live_domain_rates(64) {
-            let rate_map: HashMap<String, f64> = rates
-                .iter()
-                .map(|row| (row.domain.clone(), row.solve_rate))
-                .collect();
-            self.goal_setter.generate_from_domain_rates(&rate_map);
-            self.goal_setter.update_progress(&rate_map);
-            let _ = self.goal_setter.save(db);
+        let _ = self.refresh_goal_setter_from_live_rates(db);
+        let compacted_pending = self.compact_pending_learning_queue(db)?;
+        if compacted_pending > 0 {
+            LearningRepo::new(db).save_snapshot(
+                "pending_queue_compaction",
+                &json!({
+                    "obsoleted": compacted_pending,
+                    "reason": "semantic_near_pending_dedup",
+                }),
+            )?;
         }
 
         self.homeostasis.tick(elapsed_secs);
@@ -1407,9 +2467,61 @@ impl Orchestrator {
         let dopamine_delta = self.dopamine.modulate_beam_width(1);
         let effective_batch =
             (batch_size as i32 + modulation.beam_delta + dopamine_delta).max(1) as usize;
+        let prior_grounded_breakdown = self.latest_grounded_failure_breakdown(db)?;
+        let worker_snapshots =
+            self.tick_workers(db, effective_batch, prior_grounded_breakdown.as_ref())?;
+        let worker_proposals = self.collect_worker_proposals(&worker_snapshots);
+        let mut worker_resolution =
+            self.resolve_competition(db, &worker_proposals, effective_batch);
+        self.apply_policy_pause_escape_hatch(
+            db,
+            &mut worker_resolution,
+            effective_batch,
+            compacted_pending,
+        )?;
+        self.commit_effects(db, &worker_snapshots, &worker_resolution)?;
+        let acquisition_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Acquisition,
+            "refresh_acquisition_backlog",
+        );
+        let transfer_verify_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Transfer,
+            "verify_abstractions",
+        );
+        let transfer_spawn_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Transfer,
+            "spawn_transfer_tasks",
+        );
+        let synthesizer_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Synthesizer,
+            "mine_frontier_synthesis",
+        );
+        let retention_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Retention,
+            "run_retention_review",
+        );
+        let learner_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Learner,
+            "execute_cycle_batch",
+        );
+        let world_model_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::WorldModel,
+            "revise_world_model",
+        );
 
         // Phase 2: Autonomous Ingestion BEFORE execution to inform curriculum.
-        let corpus_results = self.corpus_manager.tick_background(db)?;
+        let corpus_results = if acquisition_enabled {
+            self.corpus_manager.tick_background(db)?
+        } else {
+            Vec::new()
+        };
         if !corpus_results.is_empty() {
             self.corpus_manager.persist_progress(db, &corpus_results)?;
             // Aggregate deltas for the broker
@@ -1421,32 +2533,63 @@ impl Orchestrator {
             }
         }
 
+        // Phase 2: Promote verified abstraction candidates before task generation so
+        // transfer projection can emit fresh abstraction_transfer tasks in the same cycle.
+        if transfer_verify_enabled {
+            let generalization = GeneralizationEngine::new(db);
+            let eval_report = generalization.eval_verify_pending(64)?;
+            if eval_report
+                .get("examined")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            {
+                LearningRepo::new(db)
+                    .save_snapshot("generalization_eval_verification", &eval_report)?;
+            }
+        }
+
         // Phase 2: Autonomous Task Generation based on latest delta + self-model.
         let default_sm = SelfModelSnapshot::default();
         let self_model = self.cached_self_model.as_ref().unwrap_or(&default_sm);
         let promoted_keys = self.reflection_engine.promoted_transform_order(db);
-        if let Err(err) = self.task_generator.tick_generation(
-            db,
-            self_model,
-            &self.last_wm_delta,
-            &promoted_keys,
-            self.config.autonomy.generalization_spawn_per_promotion,
-            self.config.autonomy.uncertainty_spawn_per_surprise,
-        ) {
-            tracing::warn!(error = %err, "autonomous task generation failed");
+        if transfer_spawn_enabled {
+            if let Err(err) = self.task_generator.tick_generation(
+                db,
+                self_model,
+                &self.last_wm_delta,
+                &promoted_keys,
+                self.config.autonomy.generalization_spawn_per_promotion,
+                self.config.autonomy.uncertainty_spawn_per_surprise,
+            ) {
+                tracing::warn!(error = %err, "autonomous task generation failed");
+            }
         }
 
-        let report = self.run_task_queue_cycle_internal(db, effective_batch, true, true)?;
+        let report = self.run_task_queue_cycle_internal(
+            db,
+            effective_batch,
+            true,
+            true,
+            acquisition_enabled,
+            retention_enabled,
+            learner_enabled,
+        )?;
+        if report.stats.attempted > 0 || LearningRepo::new(db).task_queue_summary()?.pending <= 0 {
+            self.policy_pause_streak = 0;
+        }
         let grounded_failure_breakdown = grounded_failure_breakdown(&report);
         let solve_rate = report.stats.solved as f64 / report.stats.attempted.max(1) as f64;
         let synthesis_sources = bounded_synthesis_sources(db, &report).unwrap_or_default();
-        if !synthesis_sources.is_empty() {
+        if synthesizer_enabled && !synthesis_sources.is_empty() {
             if let Ok(llm) = crate::llm_bridge::LlmClient::from_config_file() {
                 let _ = TransformSynthesizer.run_synthesis_cycle(db, &llm, &synthesis_sources);
             }
         }
-        let _ = TransformSynthesizer.evaluate_pending_specs(db);
-        let _ = TransformSynthesizer.promote_validated_specs(db);
+        if synthesizer_enabled {
+            let _ = TransformSynthesizer.evaluate_pending_specs(db);
+            let _ = TransformSynthesizer.promote_validated_specs(db);
+        }
         for item in &report.per_item {
             let prediction_error = if item.solved { 0.0 } else { 1.0 };
             let _ = self
@@ -1486,31 +2629,8 @@ impl Orchestrator {
             .map(|(domain, _)| domain);
         if let Some(domain) = top_domain.as_deref() {
             let avg_surprise = self.solve_loop.predictive_engine.get_avg_surprise(domain);
-            self.maybe_bootstrap_sparse_beliefs(db, domain, avg_surprise)?;
-            if let Ok(delta) = sare_ingest::revision_from_surprise(
-                db,
-                domain,
-                avg_surprise,
-                self.config.autonomy.surprise_threshold,
-            ) {
-                let revision_delta = delta.clone();
-                merge_world_model_delta(&mut self.last_wm_delta, delta);
-                LearningRepo::new(db).save_snapshot(
-                    "world_model_revision",
-                    &json!({
-                        "domain": domain,
-                        "surprise_score": avg_surprise,
-                        "delta": revision_delta,
-                        "revision_summary": {
-                            "beliefs_strengthened": revision_delta.beliefs_strengthened.len(),
-                            "beliefs_weakened": revision_delta.beliefs_weakened.len(),
-                            "contradictions_found": revision_delta.contradictions_found.len(),
-                            "new_causal_links": revision_delta.new_causal_links.len(),
-                            "facts_added": revision_delta.facts_added,
-                            "domains_affected": revision_delta.domains_affected,
-                        },
-                    }),
-                )?;
+            if world_model_enabled {
+                let _ = self.repair_world_model_domains(db, 3)?;
             }
             if avg_surprise > 2.0 {
                 self.homeostasis.on_surprise_high(avg_surprise);
@@ -1524,6 +2644,8 @@ impl Orchestrator {
                     );
                 }
             }
+        } else if world_model_enabled {
+            let _ = self.repair_world_model_domains(db, 3)?;
         }
 
         // Promote transforms from verified episodes after each cycle.
@@ -1575,15 +2697,76 @@ impl Orchestrator {
             self.cached_self_model = SelfModelEngine::load_latest(db)?;
         }
 
+        let _ = self.refresh_goal_setter_from_live_rates(db);
+        let compacted_pending = self.compact_pending_learning_queue(db)?;
+        if compacted_pending > 0 {
+            LearningRepo::new(db).save_snapshot(
+                "pending_queue_compaction",
+                &json!({
+                    "obsoleted": compacted_pending,
+                    "reason": "semantic_near_pending_dedup",
+                    "fast_path": true,
+                }),
+            )?;
+        }
+
         self.homeostasis.tick(elapsed_secs);
         self.dopamine.tick();
         let modulation = self.homeostasis.search_modulation();
         let dopamine_delta = self.dopamine.modulate_beam_width(1);
         let effective_batch =
             (batch_size as i32 + modulation.beam_delta + dopamine_delta).max(1) as usize;
+        let prior_grounded_breakdown = self.latest_grounded_failure_breakdown(db)?;
+        let worker_snapshots =
+            self.tick_workers(db, effective_batch, prior_grounded_breakdown.as_ref())?;
+        let worker_proposals = self.collect_worker_proposals(&worker_snapshots);
+        let mut worker_resolution =
+            self.resolve_competition(db, &worker_proposals, effective_batch);
+        self.apply_policy_pause_escape_hatch(
+            db,
+            &mut worker_resolution,
+            effective_batch,
+            compacted_pending,
+        )?;
+        self.commit_effects(db, &worker_snapshots, &worker_resolution)?;
+        let acquisition_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Acquisition,
+            "refresh_acquisition_backlog",
+        );
+        let transfer_verify_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Transfer,
+            "verify_abstractions",
+        );
+        let transfer_spawn_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Transfer,
+            "spawn_transfer_tasks",
+        );
+        let learner_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Learner,
+            "execute_cycle_batch",
+        );
+        let retention_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Retention,
+            "run_retention_review",
+        );
+        let synthesizer_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::Synthesizer,
+            "mine_frontier_synthesis",
+        );
+        let world_model_enabled = self.worker_action_selected(
+            &worker_resolution,
+            WorkerKind::WorldModel,
+            "revise_world_model",
+        );
 
         let mut corpus_slices = 0usize;
-        if cycle_index % 3 == 0 {
+        if acquisition_enabled && cycle_index % 3 == 0 {
             let corpus_results = self.corpus_manager.tick_background(db)?;
             corpus_slices = corpus_results.len();
             if !corpus_results.is_empty() {
@@ -1596,24 +2779,53 @@ impl Orchestrator {
             }
         }
 
-        if cycle_index % 2 == 0 {
+        let persistent_hotspot_pressure = self
+            .learning_truth_gate(db)
+            .ok()
+            .map(|report| !report.passed && report.repeated_expression_leak.max_repeat >= 10)
+            .unwrap_or(false);
+
+        if transfer_verify_enabled && (cycle_index % 2 == 0 || persistent_hotspot_pressure) {
+            let generalization = GeneralizationEngine::new(db);
+            let eval_report = generalization.eval_verify_pending(64)?;
+            if eval_report
+                .get("examined")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            {
+                LearningRepo::new(db)
+                    .save_snapshot("generalization_eval_verification", &eval_report)?;
+            }
             let default_sm = SelfModelSnapshot::default();
             let self_model = self.cached_self_model.as_ref().unwrap_or(&default_sm);
             let promoted_keys = self.reflection_engine.promoted_transform_order(db);
-            if let Err(err) = self.task_generator.tick_generation(
-                db,
-                self_model,
-                &self.last_wm_delta,
-                &promoted_keys,
-                self.config.autonomy.generalization_spawn_per_promotion,
-                self.config.autonomy.uncertainty_spawn_per_surprise,
-            ) {
-                tracing::warn!(error = %err, "autonomous task generation failed");
+            if transfer_spawn_enabled {
+                if let Err(err) = self.task_generator.tick_generation(
+                    db,
+                    self_model,
+                    &self.last_wm_delta,
+                    &promoted_keys,
+                    self.config.autonomy.generalization_spawn_per_promotion,
+                    self.config.autonomy.uncertainty_spawn_per_surprise,
+                ) {
+                    tracing::warn!(error = %err, "autonomous task generation failed");
+                }
             }
         }
 
-        let report =
-            self.run_task_queue_cycle_internal(db, effective_batch, false, cycle_index % 3 == 0)?;
+        let report = self.run_task_queue_cycle_internal(
+            db,
+            effective_batch,
+            false,
+            cycle_index % 3 == 0,
+            acquisition_enabled,
+            retention_enabled,
+            learner_enabled,
+        )?;
+        if report.stats.attempted > 0 || LearningRepo::new(db).task_queue_summary()?.pending <= 0 {
+            self.policy_pause_streak = 0;
+        }
         let grounded_failure_breakdown = grounded_failure_breakdown(&report);
         let solve_rate = report.stats.solved as f64 / report.stats.attempted.max(1) as f64;
         let rpe = (solve_rate - 0.5) * 2.0;
@@ -1635,48 +2847,31 @@ impl Orchestrator {
             }
         }
 
-        if cycle_index % 4 == 0 {
-            let mut domain_counts = HashMap::<String, usize>::new();
-            for item in &report.per_item {
-                *domain_counts.entry(item.domain.clone()).or_default() += 1;
-            }
-            if let Some((domain, _)) = domain_counts
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-            {
-                let avg_surprise = self.solve_loop.predictive_engine.get_avg_surprise(&domain);
-                self.maybe_bootstrap_sparse_beliefs(db, &domain, avg_surprise)?;
-                if let Ok(delta) = sare_ingest::revision_from_surprise(
-                    db,
-                    &domain,
-                    avg_surprise,
-                    self.config.autonomy.surprise_threshold,
-                ) {
-                    let revision_delta = delta.clone();
-                    merge_world_model_delta(&mut self.last_wm_delta, delta);
-                    LearningRepo::new(db).save_snapshot(
-                        "world_model_revision",
-                        &json!({
-                            "domain": domain,
-                            "surprise_score": avg_surprise,
-                            "delta": revision_delta,
-                            "revision_summary": {
-                                "beliefs_strengthened": revision_delta.beliefs_strengthened.len(),
-                                "beliefs_weakened": revision_delta.beliefs_weakened.len(),
-                                "contradictions_found": revision_delta.contradictions_found.len(),
-                                "new_causal_links": revision_delta.new_causal_links.len(),
-                                "facts_added": revision_delta.facts_added,
-                                "domains_affected": revision_delta.domains_affected,
-                            },
-                        }),
-                    )?;
-                }
-            }
+        if world_model_enabled && (cycle_index % 2 == 0 || persistent_hotspot_pressure) {
+            let _ = self.repair_world_model_domains(db, 3)?;
         }
 
-        if cycle_index % 12 == 0 {
+        let semantic_stale = EmbeddingsIndex::load(db)
+            .ok()
+            .and_then(|idx| {
+                EmbeddingsIndex::source_doc_count(db, 5_000)
+                    .ok()
+                    .map(|expected| idx.total_docs() < expected)
+            })
+            .unwrap_or(false);
+        let slow_lane_due = self
+            .last_slow_lane_at
+            .map(|ts| now - ts >= Duration::minutes(15))
+            .unwrap_or(true);
+
+        if semantic_stale || (slow_lane_due && cycle_index % 24 == 0) {
+            let _ = self.refresh_memory_indices(db);
+        }
+
+        if synthesizer_enabled && slow_lane_due && cycle_index % 24 == 0 {
             let _ = self.reflection_engine.extract_and_promote(db);
             self.sleep_cycle(db)?;
+            self.last_slow_lane_at = Some(now);
         }
 
         self.maybe_write_snapshot(db, Some(&report))?;
@@ -1708,8 +2903,14 @@ impl Orchestrator {
         })
     }
 
-    fn persist_learning_state(&mut self, db: &Db, report: &LearnCycleReport) -> Result<()> {
+    fn persist_learning_state(
+        &mut self,
+        db: &Db,
+        report: &LearnCycleReport,
+        retention_enabled: bool,
+    ) -> Result<()> {
         let repo = LearningRepo::new(db);
+        let generalization = GeneralizationEngine::new(db);
         let concept_repo = ConceptFormationRepo::new(db);
         let weak_domains = [
             "mathematics",
@@ -1820,6 +3021,14 @@ impl Orchestrator {
                     }),
                 })?;
             }
+            if item.abstraction_id.is_some() || item.transfer_opportunity_id.is_some() {
+                let _ = generalization.consume_transfer_result(
+                    item.abstraction_id.as_deref(),
+                    item.transfer_opportunity_id.as_deref(),
+                    item.solved,
+                    item.heldout,
+                );
+            }
         }
 
         repo.set_transfer_stats(&TransferStats {
@@ -1844,19 +3053,23 @@ impl Orchestrator {
                 payload: json!({"source": "solve_loop"}),
             });
         repo.save_grounded_summary(&grounded_summary)?;
-        let retention_summary = repo
-            .retention_review_summary()?
-            .unwrap_or(RetentionSummary {
-                due_items: report.stats.attempted as i64,
-                retained_items: report.stats.solved as i64,
-                retention_rate: if report.stats.attempted > 0 {
-                    report.stats.solved as f64 / report.stats.attempted as f64
-                } else {
-                    0.0
-                },
-                payload: json!({"source": "solve_loop"}),
-            });
-        repo.save_retention_summary(&retention_summary)?;
+        if retention_enabled {
+            let retention_summary = repo
+                .retention_review_summary()?
+                .unwrap_or(RetentionSummary {
+                    due_items: report.stats.attempted as i64,
+                    retained_items: report.stats.solved as i64,
+                    retention_rate: if report.stats.attempted > 0 {
+                        report.stats.solved as f64 / report.stats.attempted as f64
+                    } else {
+                        0.0
+                    },
+                    payload: json!({"source": "solve_loop"}),
+                });
+            repo.save_retention_summary(&retention_summary)?;
+            let retention_tick = generalization.retention_tick(256)?;
+            repo.save_snapshot("generalization_retention", &retention_tick)?;
+        }
         Ok(())
     }
 
@@ -1904,7 +3117,7 @@ impl Orchestrator {
             }
         }
         if repo.pending_tasks_by_source("transfer_suite", 24)?.len() < 6 {
-            for task in self.acquisition_planner.transfer_suite_tasks() {
+            for task in self.acquisition_planner.transfer_suite_tasks(db)? {
                 repo.upsert_learning_task(&task)?;
             }
         }
@@ -2003,28 +3216,56 @@ impl Orchestrator {
             .cloned()
             .or_else(|| self.latest_grounded_failure_breakdown(db).ok().flatten())
             .unwrap_or_default();
+        let quota_window = execution_quota_window(db, 256)?;
+        let failed_canonicals = failed_canonical_quarantine_window(db, 120, 4)?;
+        let hot_domains = hottest_domains(&quota_window, 2);
 
         let retention_cap = 96i64.max(exploratory_pending / 2);
         if retention_pending < retention_cap {
-            self.seed_retention_tasks(db, (retention_cap - retention_pending).min(12))?;
+            self.seed_retention_tasks(
+                db,
+                (retention_cap - retention_pending).min(12),
+                &quota_window,
+                &failed_canonicals,
+                &hot_domains,
+            )?;
         }
 
         let grounded_cap =
             (72i64.max(exploratory_pending / 3) + breakdown.grounded_pressure_bonus()).min(168);
         if grounded_pending < grounded_cap {
-            self.seed_grounded_tasks(db, (grounded_cap - grounded_pending).min(12))?;
+            self.seed_grounded_tasks(
+                db,
+                (grounded_cap - grounded_pending).min(12),
+                &quota_window,
+                &failed_canonicals,
+                &hot_domains,
+            )?;
         }
 
         let uncertainty_cap =
             (48i64.max(exploratory_pending / 4) + breakdown.uncertainty_pressure_bonus()).min(120);
         if uncertainty_pending < uncertainty_cap {
-            self.seed_uncertainty_tasks(db, (uncertainty_cap - uncertainty_pending).min(12))?;
+            self.seed_uncertainty_tasks(
+                db,
+                (uncertainty_cap - uncertainty_pending).min(12),
+                &quota_window,
+                &failed_canonicals,
+                &hot_domains,
+            )?;
         }
 
         Ok(())
     }
 
-    fn seed_retention_tasks(&self, db: &Db, limit: i64) -> Result<()> {
+    fn seed_retention_tasks(
+        &self,
+        db: &Db,
+        limit: i64,
+        window: &ExecutionQuotaWindow,
+        failed_canonicals: &HashSet<String>,
+        hot_domains: &[String],
+    ) -> Result<()> {
         if limit <= 0 {
             return Ok(());
         }
@@ -2035,41 +3276,26 @@ impl Orchestrator {
                 ep.domain.as_str(),
                 "mathematics" | "physics" | "chemistry" | "technology" | "word_problems"
             ) && !skip_thin_symbolic_seed(&ep.domain, &ep.problem)
+                && !hot_domains.iter().any(|domain| domain == &ep.domain)
         }) {
             let task = self
                 .acquisition_planner
                 .retention_task_for_episode(&episode);
-            repo.upsert_learning_task(&task)?;
-        }
-        Ok(())
-    }
-
-    fn seed_grounded_tasks(&self, db: &Db, per_domain_limit: i64) -> Result<()> {
-        if per_domain_limit <= 0 {
-            return Ok(());
-        }
-        let repo = LearningRepo::new(db);
-        let episodes_repo = EpisodesRepo::new(db);
-        for domain in [
-            "mathematics",
-            "physics",
-            "chemistry",
-            "technology",
-            "word_problems",
-        ] {
-            for episode in episodes_repo
-                .recent_failures(domain, per_domain_limit)?
-                .into_iter()
-                .filter(|ep| !skip_thin_symbolic_seed(&ep.domain, &ep.problem))
-            {
-                let task = self.acquisition_planner.grounded_task_for_episode(&episode);
+            if !maintenance_task_blocked(&task, window, failed_canonicals) {
                 repo.upsert_learning_task(&task)?;
             }
         }
         Ok(())
     }
 
-    fn seed_uncertainty_tasks(&self, db: &Db, per_domain_limit: i64) -> Result<()> {
+    fn seed_grounded_tasks(
+        &self,
+        db: &Db,
+        per_domain_limit: i64,
+        window: &ExecutionQuotaWindow,
+        failed_canonicals: &HashSet<String>,
+        hot_domains: &[String],
+    ) -> Result<()> {
         if per_domain_limit <= 0 {
             return Ok(());
         }
@@ -2082,6 +3308,46 @@ impl Orchestrator {
             "technology",
             "word_problems",
         ] {
+            if hot_domains.iter().any(|item| item == domain) {
+                continue;
+            }
+            for episode in episodes_repo
+                .recent_failures(domain, per_domain_limit)?
+                .into_iter()
+                .filter(|ep| !skip_thin_symbolic_seed(&ep.domain, &ep.problem))
+            {
+                let task = self.acquisition_planner.grounded_task_for_episode(&episode);
+                if !maintenance_task_blocked(&task, window, failed_canonicals) {
+                    repo.upsert_learning_task(&task)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_uncertainty_tasks(
+        &self,
+        db: &Db,
+        per_domain_limit: i64,
+        window: &ExecutionQuotaWindow,
+        failed_canonicals: &HashSet<String>,
+        hot_domains: &[String],
+    ) -> Result<()> {
+        if per_domain_limit <= 0 {
+            return Ok(());
+        }
+        let repo = LearningRepo::new(db);
+        let episodes_repo = EpisodesRepo::new(db);
+        for domain in [
+            "mathematics",
+            "physics",
+            "chemistry",
+            "technology",
+            "word_problems",
+        ] {
+            if hot_domains.iter().any(|item| item == domain) {
+                continue;
+            }
             for episode in episodes_repo
                 .recent_failures(domain, per_domain_limit)?
                 .into_iter()
@@ -2113,7 +3379,9 @@ impl Orchestrator {
                         "generator_kind": "grounded_failure_repair",
                     }),
                 };
-                repo.upsert_learning_task(&task)?;
+                if !maintenance_task_blocked(&task, window, failed_canonicals) {
+                    repo.upsert_learning_task(&task)?;
+                }
             }
         }
         Ok(())
@@ -2169,12 +3437,23 @@ impl Orchestrator {
                     repo.save_snapshot("working_memory", working_memory)?;
                 }
             }
-            if let Ok((model, report)) = crate::working_attention::train_working_attention_model(
-                db,
-                &crate::working_attention::WorkingAttentionTrainerConfig::default(),
-            ) {
-                model.save(db)?;
-                repo.save_snapshot("working_attention_training", &serde_json::to_value(report)?)?;
+            let slow_lane_recent = self
+                .last_slow_lane_at
+                .map(|ts| now - ts <= Duration::minutes(2))
+                .unwrap_or(false);
+            if slow_lane_recent {
+                if let Ok((model, report)) =
+                    crate::working_attention::train_working_attention_model(
+                        db,
+                        &crate::working_attention::WorkingAttentionTrainerConfig::default(),
+                    )
+                {
+                    model.save(db)?;
+                    repo.save_snapshot(
+                        "working_attention_training",
+                        &serde_json::to_value(report)?,
+                    )?;
+                }
             }
             self.last_snapshot_at = Some(now);
         }
@@ -2193,7 +3472,7 @@ impl Orchestrator {
         let semantic = world_repo.fact_count_by_domain("encyclopedia")?
             + world_repo.fact_count_by_domain("knowledge")?;
         let working = LearningRepo::new(db).task_queue_summary()?.pending;
-        let semantic_index = EmbeddingsIndex::load(db)?;
+        let semantic_index = EmbeddingsIndex::load_ready(db, 2_000)?;
         Ok(json!({
             "episodic": episodic,
             "procedural": procedural,
@@ -2287,33 +3566,128 @@ impl Orchestrator {
         Ok(())
     }
 
-    fn maybe_bootstrap_sparse_beliefs(
-        &self,
-        db: &Db,
-        domain: &str,
-        avg_surprise: f64,
-    ) -> Result<()> {
-        if avg_surprise < self.config.autonomy.surprise_threshold * 0.5 {
-            return Ok(());
+    fn repair_world_model_domains(&mut self, db: &Db, max_domains: usize) -> Result<Value> {
+        let repo = WorldModelRepo::new(db);
+        let actionable = repo.actionable_gap_reports(max_domains)?;
+        let actionable_total = actionable.len();
+        let mut processed = Vec::new();
+        let mut beliefs_seeded = 0usize;
+        let mut contradictions_found = 0usize;
+        let mut contradictions_rewritten = 0usize;
+        let mut schemas_promoted = 0usize;
+        let mut beliefs_weakened = 0usize;
+        let mut new_causal_links = 0usize;
+        let mut facts_added = 0usize;
+        let mut surprise_peak = 0.0f64;
+        let mut domains_affected = Vec::<String>::new();
+
+        for gap in actionable {
+            let domain = gap.domain.clone();
+            let avg_surprise = self.solve_loop.predictive_engine.get_avg_surprise(&domain);
+            surprise_peak = surprise_peak.max(avg_surprise);
+
+            let seeded_from_facts = if gap.unsupported_facts > 0 {
+                repo.seed_beliefs_from_facts(&domain, 2)?
+            } else {
+                0
+            };
+            let seeded_from_causal_links = if gap.weak_causal_links > 0 {
+                repo.seed_beliefs_from_causal_links(&domain, 2)?
+            } else {
+                0
+            };
+            let contradiction_pairs = sare_ingest::detect_contradictions(db, &domain)?;
+            let contradiction_count = contradiction_pairs.len();
+            let mut rewritten = 0usize;
+            for (left, right) in contradiction_pairs.iter().take(4) {
+                if repo.rewrite_belief_from_contradiction(&domain, left, Some(right))? {
+                    rewritten += 1;
+                }
+            }
+            let promoted = repo.promote_schema_from_cluster(&domain)?;
+
+            let mut weakened = 0usize;
+            let mut revised_facts_added = 0usize;
+            let mut revised_new_causal_links = 0usize;
+            if avg_surprise > self.config.autonomy.surprise_threshold {
+                let delta = sare_ingest::revision_from_surprise(
+                    db,
+                    &domain,
+                    avg_surprise,
+                    self.config.autonomy.surprise_threshold,
+                )?;
+                weakened = delta.beliefs_weakened.len();
+                revised_facts_added = delta.facts_added;
+                revised_new_causal_links = delta.new_causal_links.len();
+                merge_world_model_delta(&mut self.last_wm_delta, delta.clone());
+            }
+
+            let structural_effect = seeded_from_facts
+                + seeded_from_causal_links
+                + rewritten
+                + weakened
+                + revised_facts_added
+                + revised_new_causal_links;
+            if structural_effect == 0 {
+                continue;
+            }
+
+            beliefs_seeded += seeded_from_facts + seeded_from_causal_links;
+            contradictions_found += contradiction_count;
+            contradictions_rewritten += rewritten;
+            schemas_promoted += promoted;
+            beliefs_weakened += weakened;
+            new_causal_links += revised_new_causal_links;
+            facts_added += revised_facts_added;
+            if !domains_affected.iter().any(|existing| existing == &domain) {
+                domains_affected.push(domain.clone());
+            }
+            processed.push(json!({
+                "domain": domain,
+                "gap_score": gap.gap_score,
+                "unsupported_facts": gap.unsupported_facts,
+                "weak_causal_links": gap.weak_causal_links,
+                "bootstrap_hypothesis_count": gap.bootstrap_hypothesis_count,
+                "avg_surprise": avg_surprise,
+                "seeded_from_facts": seeded_from_facts,
+                "seeded_from_causal_links": seeded_from_causal_links,
+                "contradictions_found": contradiction_count,
+                "contradictions_rewritten": rewritten,
+                "schemas_promoted": promoted,
+                "structural_effect": structural_effect,
+                "beliefs_weakened": weakened,
+                "new_causal_links": revised_new_causal_links,
+                "facts_added": revised_facts_added,
+            }));
         }
-        let world_repo = WorldModelRepo::new(db);
-        if world_repo.beliefs_by_domain(domain)?.len() >= 2 {
-            return Ok(());
+
+        let summary = json!({
+            "domains_considered": actionable_total,
+            "domains_processed": processed.len(),
+            "surprise_score": surprise_peak,
+            "delta": {
+                "domains_affected": domains_affected.clone(),
+                "facts_added": facts_added,
+                "new_causal_links": new_causal_links,
+                "beliefs_weakened": beliefs_weakened,
+                "contradictions_found": contradictions_found,
+            },
+            "revision_summary": {
+                "beliefs_seeded": beliefs_seeded,
+                "beliefs_weakened": beliefs_weakened,
+                "contradictions_found": contradictions_found,
+                "contradictions_rewritten": contradictions_rewritten,
+                "schemas_promoted": schemas_promoted,
+                "new_causal_links": new_causal_links,
+                "facts_added": facts_added,
+                "domains_affected": domains_affected.clone(),
+            },
+            "domains": processed,
+        });
+        if !processed.is_empty() {
+            LearningRepo::new(db).save_snapshot("world_model_revision", &summary)?;
         }
-        let seeded_from_facts = world_repo.seed_beliefs_from_facts(domain, 1)?;
-        let seeded_from_causal = world_repo.seed_beliefs_from_causal_links(domain, 1)?;
-        if seeded_from_facts > 0 || seeded_from_causal > 0 {
-            LearningRepo::new(db).save_snapshot(
-                "world_model_belief_seed",
-                &json!({
-                    "domain": domain,
-                    "seeded_from_facts": seeded_from_facts,
-                    "seeded_from_causal_links": seeded_from_causal,
-                    "avg_surprise": avg_surprise,
-                }),
-            )?;
-        }
-        Ok(())
+        Ok(summary)
     }
 
     fn upsert_status(
@@ -2381,7 +3755,7 @@ impl Orchestrator {
                 "matches": cognition.semantic_matches,
                 "match_count": cognition.semantic_matches.len(),
                 "cross_representation_match_count": cognition.semantic_cross_representation_matches,
-                "stats": EmbeddingsIndex::load(db)
+                "stats": EmbeddingsIndex::load_ready(db, 2_000)
                     .map(|idx| idx.stats())
                     .unwrap_or_else(|_| json!({})),
             },
@@ -2451,10 +3825,29 @@ fn task_to_solve_item(task: sare_memory::LearningTask) -> SolveItem {
         .with_task_context(task.last_result)
 }
 
+fn empty_learn_cycle_report() -> LearnCycleReport {
+    let now = Utc::now().to_rfc3339();
+    LearnCycleReport {
+        stats: crate::solver::LearnCycleStats::default(),
+        per_item: Vec::new(),
+        started_at: now.clone(),
+        finished_at: now,
+    }
+}
+
 fn merge_task_result_metadata(existing: &Value, item: &crate::solver::LearnItemReport) -> Value {
     let mut merged = existing.as_object().cloned().unwrap_or_default();
     merged.insert("solved".into(), json!(item.solved));
     merged.insert("algorithm_used".into(), json!(item.algorithm_used));
+    merged.insert(
+        "prediction_ledger_id".into(),
+        json!(item.prediction_ledger_id),
+    );
+    merged.insert("abstraction_id".into(), json!(item.abstraction_id));
+    merged.insert(
+        "transfer_opportunity_id".into(),
+        json!(item.transfer_opportunity_id),
+    );
     merged.insert("transfer_outcome".into(), json!(item.transfer_outcome));
     merged.insert("rescue_source".into(), json!(item.rescue_source));
     merged.insert("domain".into(), json!(item.domain));
@@ -2858,6 +4251,494 @@ fn recent_episode_window(db: &Db, limit: usize) -> Result<Vec<sare_memory::Episo
     Ok(episodes)
 }
 
+fn execution_quota_window(db: &Db, limit: usize) -> Result<ExecutionQuotaWindow> {
+    let episodes = EpisodesRepo::new(db).recent_successes(limit as i64)?;
+    let mut window = ExecutionQuotaWindow::default();
+    for episode in episodes {
+        let source_kind = episode_source_kind(&episode);
+        let family = expression_replay_family(&episode.domain, &episode.problem);
+        let canonical = canonical_replay_label(&episode.domain, &episode.problem);
+        window.total_solved += 1;
+        *window
+            .domain_counts
+            .entry(episode.domain.clone())
+            .or_default() += 1;
+        *window.source_counts.entry(source_kind.clone()).or_default() += 1;
+        *window.family_counts.entry(family.clone()).or_default() += 1;
+        *window
+            .canonical_counts
+            .entry(canonical.clone())
+            .or_default() += 1;
+        window.recent.push(RecentSolvedEvent {
+            domain: episode.domain,
+            source_kind,
+            expression: episode.problem,
+            family,
+            canonical,
+        });
+    }
+    Ok(window)
+}
+
+fn failed_canonical_quarantine_window(
+    db: &Db,
+    limit: usize,
+    failure_cap: usize,
+) -> Result<HashSet<String>> {
+    if failure_cap == 0 {
+        return Ok(HashSet::new());
+    }
+    let episodes = EpisodesRepo::new(db).recent_episodes(limit as i64)?;
+    let mut attempts = HashMap::<String, (usize, usize)>::new();
+    for episode in episodes {
+        let canonical = canonical_replay_label(&episode.domain, &episode.problem);
+        if canonical.is_empty() {
+            continue;
+        }
+        let entry = attempts.entry(canonical).or_default();
+        entry.0 += 1;
+        if episode.solved {
+            entry.1 += 1;
+        }
+    }
+    Ok(attempts
+        .into_iter()
+        .filter_map(|(canonical, (count, solved))| {
+            if count >= failure_cap && solved == 0 {
+                Some(canonical)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
+fn is_novel_execution_task(
+    task: &sare_memory::LearningTask,
+    window: &ExecutionQuotaWindow,
+    abstraction_repo: &AbstractionRepo<'_>,
+    abstraction_reuse: &mut HashMap<String, u64>,
+) -> Result<bool> {
+    let total = window.total_solved.max(1) as f64;
+    let domain_recent = window.domain_counts.get(&task.domain).copied().unwrap_or(0);
+    let source_recent = window
+        .source_counts
+        .get(&task.source_kind)
+        .copied()
+        .unwrap_or(0);
+    if domain_recent <= 2 || ratio(domain_recent as f64, total) <= 0.08 {
+        return Ok(true);
+    }
+    if source_recent <= 2 || ratio(source_recent as f64, total) <= 0.08 {
+        return Ok(true);
+    }
+    if task_transfer_distance(task) == Some("far") {
+        return Ok(true);
+    }
+    if let Some(abstraction_id) = task_abstraction_id(task) {
+        let reuse = if let Some(reuse) = abstraction_reuse.get(&abstraction_id).copied() {
+            reuse
+        } else {
+            let reuse = abstraction_repo
+                .get(&abstraction_id)?
+                .map(|record| record.reuse_count)
+                .unwrap_or(0);
+            abstraction_reuse.insert(abstraction_id, reuse);
+            reuse
+        };
+        if reuse <= 2 {
+            return Ok(true);
+        }
+    }
+    if !semantic_execution_blocked(task, &[], window) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn is_exploit_execution_task(
+    task: &sare_memory::LearningTask,
+    window: &ExecutionQuotaWindow,
+    abstraction_repo: &AbstractionRepo<'_>,
+    abstraction_reuse: &mut HashMap<String, u64>,
+) -> Result<bool> {
+    let total = window.total_solved.max(1) as f64;
+    let domain_recent = window.domain_counts.get(&task.domain).copied().unwrap_or(0);
+    let source_recent = window
+        .source_counts
+        .get(&task.source_kind)
+        .copied()
+        .unwrap_or(0);
+    if domain_recent <= 2 || ratio(domain_recent as f64, total) <= 0.08 {
+        return Ok(false);
+    }
+    if source_recent <= 2 || ratio(source_recent as f64, total) <= 0.08 {
+        return Ok(false);
+    }
+    if task_transfer_distance(task) == Some("far") {
+        return Ok(false);
+    }
+    if let Some(abstraction_id) = task_abstraction_id(task) {
+        let reuse = if let Some(reuse) = abstraction_reuse.get(&abstraction_id).copied() {
+            reuse
+        } else {
+            let reuse = abstraction_repo
+                .get(&abstraction_id)?
+                .map(|record| record.reuse_count)
+                .unwrap_or(0);
+            abstraction_reuse.insert(abstraction_id, reuse);
+            reuse
+        };
+        if reuse <= 2 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutionLane {
+    Repair,
+    Novelty,
+    Exploit,
+}
+
+fn is_repair_execution_task(task: &sare_memory::LearningTask) -> bool {
+    if matches!(
+        task.source_kind.as_str(),
+        "grounded_review" | "uncertainty_reduction" | "contradiction_probe" | "retention_review"
+    ) {
+        return true;
+    }
+    if matches!(
+        task.suite_name.as_str(),
+        "world_model_repair" | "analogy_repair" | "concept_split_repair" | "inconsistency_resolution"
+    ) {
+        return true;
+    }
+    matches!(
+        task.last_result.get("generator_kind").and_then(Value::as_str),
+        Some(
+            "world_model_repair"
+                | "grounded_failure_repair"
+                | "analogy_repair"
+                | "concept_split_repair"
+                | "hypothesis_probe"
+        )
+    )
+}
+
+fn execution_quota_blocks_task(
+    task: &sare_memory::LearningTask,
+    selected: &[sare_memory::LearningTask],
+    window: &ExecutionQuotaWindow,
+    failed_canonicals: &HashSet<String>,
+    limit: usize,
+) -> bool {
+    if window.total_solved == 0 {
+        return false;
+    }
+    let total = window.total_solved as f64;
+    let domain_recent = window.domain_counts.get(&task.domain).copied().unwrap_or(0);
+    let domain_share = ratio(domain_recent as f64, total);
+    let selected_same_domain = selected
+        .iter()
+        .filter(|item| item.domain == task.domain)
+        .count();
+    let domain_cap = if domain_share >= 0.45 {
+        1
+    } else if domain_share >= 0.30 {
+        2
+    } else {
+        ((limit as f64) * 0.45).ceil() as usize
+    }
+    .max(1);
+    if selected_same_domain >= domain_cap {
+        return true;
+    }
+
+    let source_recent = window
+        .source_counts
+        .get(&task.source_kind)
+        .copied()
+        .unwrap_or(0);
+    let source_share = ratio(source_recent as f64, total);
+    let selected_same_source = selected
+        .iter()
+        .filter(|item| item.source_kind == task.source_kind)
+        .count();
+    let source_cap = if source_share >= 0.55 {
+        1
+    } else if source_share >= 0.35 {
+        2
+    } else {
+        ((limit as f64) * 0.50).ceil() as usize
+    }
+    .max(1);
+    if selected_same_source >= source_cap {
+        return true;
+    }
+    if task.source_kind == "failure_replay" && source_share >= 0.10 {
+        return true;
+    }
+
+    let family = expression_replay_family(&task.domain, &task.expression);
+    let family_recent = window.family_counts.get(&family).copied().unwrap_or(0);
+    let selected_same_family = selected
+        .iter()
+        .filter(|item| expression_replay_family(&item.domain, &item.expression) == family)
+        .count();
+    if family_recent >= 4 || selected_same_family >= 1 {
+        return true;
+    }
+
+    let canonical = canonical_replay_label(&task.domain, &task.expression);
+    if failed_canonicals.contains(&canonical) {
+        return true;
+    }
+    let canonical_recent = window
+        .canonical_counts
+        .get(&canonical)
+        .copied()
+        .unwrap_or(0);
+    let selected_same_canonical = selected
+        .iter()
+        .filter(|item| canonical_replay_label(&item.domain, &item.expression) == canonical)
+        .count();
+    if canonical_recent >= 3 || selected_same_canonical >= 1 {
+        return true;
+    }
+
+    semantic_execution_blocked(task, selected, window)
+}
+
+fn hottest_domains(window: &ExecutionQuotaWindow, limit: usize) -> Vec<String> {
+    let mut domains = window
+        .domain_counts
+        .iter()
+        .map(|(domain, count)| (domain.clone(), *count))
+        .collect::<Vec<_>>();
+    domains.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    domains
+        .into_iter()
+        .take(limit)
+        .map(|(domain, _)| domain)
+        .collect()
+}
+
+fn replay_sensitive_source(source_kind: &str) -> bool {
+    matches!(
+        source_kind,
+        "failure_replay"
+            | "grounded_review"
+            | "retention_review"
+            | "transfer_probe"
+            | "uncertainty_reduction"
+    )
+}
+
+fn maintenance_task_blocked(
+    task: &sare_memory::LearningTask,
+    window: &ExecutionQuotaWindow,
+    failed_canonicals: &HashSet<String>,
+) -> bool {
+    if window.total_solved == 0 {
+        return failed_canonicals.contains(&canonical_replay_label(&task.domain, &task.expression));
+    }
+    let family = expression_replay_family(&task.domain, &task.expression);
+    let canonical = canonical_replay_label(&task.domain, &task.expression);
+    failed_canonicals.contains(&canonical)
+        || window.family_counts.get(&family).copied().unwrap_or(0) >= 4
+        || window
+            .canonical_counts
+            .get(&canonical)
+            .copied()
+            .unwrap_or(0)
+            >= 3
+        || semantic_execution_blocked(task, &[], window)
+}
+
+fn semantic_execution_blocked(
+    task: &sare_memory::LearningTask,
+    selected: &[sare_memory::LearningTask],
+    window: &ExecutionQuotaWindow,
+) -> bool {
+    let family = expression_replay_family(&task.domain, &task.expression);
+    let task_canonical = canonical_replay_label(&task.domain, &task.expression);
+    if selected.iter().any(|item| {
+        item.domain == task.domain
+            && semantic_similarity_for_texts(&item.expression, &task.expression) >= 0.92
+    }) {
+        return true;
+    }
+    let domain_recent = window.domain_counts.get(&task.domain).copied().unwrap_or(0);
+    let source_recent = window
+        .source_counts
+        .get(&task.source_kind)
+        .copied()
+        .unwrap_or(0);
+    let family_recent = window.family_counts.get(&family).copied().unwrap_or(0);
+    let canonical_recent = window
+        .canonical_counts
+        .get(&task_canonical)
+        .copied()
+        .unwrap_or(0);
+    if domain_recent < 3 && source_recent < 3 && family_recent == 0 && canonical_recent == 0 {
+        return false;
+    }
+    window.recent.iter().any(|recent| {
+        (recent.domain == task.domain
+            || recent.source_kind == task.source_kind
+            || recent.family == family
+            || recent.canonical == task_canonical)
+            && semantic_similarity_for_texts(&recent.expression, &task.expression) >= 0.92
+    })
+}
+
+fn replay_window_report(window: &ExecutionQuotaWindow) -> ReplayWindowReport {
+    fn top_keys(map: &HashMap<String, usize>, threshold: usize, limit: usize) -> Vec<String> {
+        let mut entries = map
+            .iter()
+            .filter(|(_, count)| **count >= threshold)
+            .map(|(key, count)| (key.clone(), *count))
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    ReplayWindowReport {
+        recent_solved: window.total_solved,
+        hot_domains: top_keys(&window.domain_counts, 8, 5),
+        hot_sources: top_keys(&window.source_counts, 8, 5),
+        hot_families: top_keys(&window.family_counts, 4, 8),
+        hot_canonicals: top_keys(&window.canonical_counts, 3, 8),
+    }
+}
+
+fn runtime_worker_budget(
+    worker: WorkerKind,
+    batch_size: usize,
+    candidates: &[WorkerProposal],
+    truth_gate: Option<&TruthGateReport>,
+    frontier: Option<&Value>,
+) -> crate::workers::WorkerDecisionBudget {
+    let mut budget = worker_budget(worker, batch_size);
+    let top_priority = candidates
+        .iter()
+        .map(|proposal| proposal.priority)
+        .fold(0.0, f64::max);
+    let truth_blocked = truth_gate.map(|report| !report.passed).unwrap_or(false);
+    let hotspot_count = truth_gate
+        .map(|report| report.repeated_expression_leak.hotspot_count)
+        .unwrap_or(0);
+    let max_repeat = truth_gate
+        .map(|report| report.repeated_expression_leak.max_repeat)
+        .unwrap_or(0);
+    let far_transfer_count = frontier
+        .and_then(|value| value.get("far_transfer_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let duplicate_ratio = frontier
+        .and_then(|value| value.get("duplicate_ratio"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let active_domain_concentration = frontier
+        .and_then(|value| value.get("active_abstractions_by_domain"))
+        .and_then(Value::as_array)
+        .map(|domains| {
+            let total: u64 = domains
+                .iter()
+                .filter_map(|entry| entry.get("count").and_then(Value::as_u64))
+                .sum();
+            let top = domains
+                .iter()
+                .filter_map(|entry| entry.get("count").and_then(Value::as_u64))
+                .max()
+                .unwrap_or(0);
+            if total == 0 {
+                0.0
+            } else {
+                top as f64 / total as f64
+            }
+        })
+        .unwrap_or(0.0);
+
+    if top_priority < 0.5
+        && matches!(
+            worker,
+            WorkerKind::Acquisition | WorkerKind::Synthesizer | WorkerKind::Retention
+        )
+    {
+        budget.max_commits = 0;
+    }
+
+    if worker == WorkerKind::Transfer {
+        let has_verify = candidates
+            .iter()
+            .any(|proposal| proposal.action == "verify_abstractions" && proposal.priority >= 0.7);
+        let has_spawn = candidates
+            .iter()
+            .any(|proposal| proposal.action == "spawn_transfer_tasks" && proposal.priority >= 0.7);
+        if has_verify && has_spawn {
+            budget.max_commits = 2;
+        }
+    }
+
+    if worker == WorkerKind::WorldModel {
+        budget.max_commits = usize::from(truth_blocked || top_priority >= 0.7);
+    }
+
+    if truth_blocked && hotspot_count >= 6 {
+        match worker {
+            WorkerKind::WorldModel => budget.max_commits = budget.max_commits.max(1),
+            WorkerKind::Transfer if far_transfer_count < 16 => {
+                budget.max_commits = budget.max_commits.max(2.min(candidates.len()))
+            }
+            WorkerKind::Synthesizer if top_priority < 0.7 => budget.max_commits = 0,
+            _ => {}
+        }
+    }
+    if truth_blocked && max_repeat >= 10 {
+        match worker {
+            WorkerKind::Learner => budget.max_commits = 0,
+            WorkerKind::Transfer => {
+                budget.max_commits = budget.max_commits.max(2.min(candidates.len()))
+            }
+            WorkerKind::WorldModel => budget.max_commits = budget.max_commits.max(1),
+            _ => {}
+        }
+    }
+    if truth_blocked && active_domain_concentration >= 0.55 {
+        match worker {
+            WorkerKind::Transfer if far_transfer_count >= 12 => {
+                budget.max_commits = budget.max_commits.min(1);
+            }
+            WorkerKind::WorldModel => {
+                budget.max_commits = budget.max_commits.max(1);
+            }
+            _ => {}
+        }
+    }
+    if truth_blocked && duplicate_ratio >= 0.28 {
+        match worker {
+            WorkerKind::Learner if top_priority >= 0.5 && max_repeat < 10 => {
+                budget.max_commits = budget.max_commits.max(1.min(candidates.len()));
+            }
+            WorkerKind::Synthesizer if top_priority < 0.72 => {
+                budget.max_commits = 0;
+            }
+            _ => {}
+        }
+    }
+
+    budget.max_commits = budget.max_commits.min(candidates.len());
+    budget
+}
+
 fn bounded_synthesis_sources(
     db: &Db,
     report: &LearnCycleReport,
@@ -2927,6 +4808,132 @@ fn normalize_expression(expression: &str) -> String {
         .join(" ")
         .trim()
         .to_ascii_lowercase()
+}
+
+fn expression_replay_family(domain: &str, expression: &str) -> String {
+    let trimmed = expression.trim();
+    let label = if let Some((prefix, _)) = trimmed.split_once(':') {
+        let words = prefix.split_whitespace().count();
+        if (2..=18).contains(&words) {
+            prefix.trim().to_string()
+        } else {
+            trimmed
+                .split_whitespace()
+                .take(10)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    } else {
+        trimmed
+            .split_whitespace()
+            .take(10)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!("{domain}::{}", normalize_replay_label(&label))
+}
+
+fn canonical_replay_label(domain: &str, expression: &str) -> String {
+    format!("{domain}::{}", canonical_replay_expression(expression))
+}
+
+fn canonical_replay_expression(expression: &str) -> String {
+    let mut current = expression.trim().to_string();
+    for _ in 0..8 {
+        let next = unwrap_replay_prompt(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    normalize_expression(&current)
+}
+
+fn unwrap_replay_prompt(expression: &str) -> String {
+    let trimmed = expression.trim();
+    if let Some(rest) = trimmed.strip_prefix("Restate this idea in different words:") {
+        return rest.trim().to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("Using evidence, explain why") {
+        return rest.trim().to_string();
+    }
+    for prefix in [
+        "Grounded relation check:",
+        "Grounded causal check:",
+        "Grounded procedure check:",
+        "Grounded concrete-case check:",
+        "Grounded critique check:",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some((_, rhs)) = rest.rsplit_once(':') {
+                return rhs.trim().to_string();
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Apply the same idea to a fresh ") {
+        if let Some((_, rhs)) = rest.split_once(" case:") {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Apply this ") {
+        if let Some((_, rhs)) = rest.split_once(" case:") {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Explain in words what relationship ") {
+        if let Some(core) = rest.strip_suffix(" expresses") {
+            return core.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_replay_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut last_was_sep = false;
+    for ch in value.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_was_sep = false;
+        } else if !last_was_sep {
+            out.push('_');
+            last_was_sep = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn episode_source_kind(episode: &sare_memory::Episode) -> String {
+    episode
+        .metadata
+        .get("source_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn task_transfer_distance(task: &sare_memory::LearningTask) -> Option<&str> {
+    task.last_result
+        .get("distance")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            task.artifact_key
+                .strip_prefix("abstraction_transfer::")
+                .and_then(|suffix| suffix.rsplit("::").next())
+        })
+}
+
+fn task_abstraction_id(task: &sare_memory::LearningTask) -> Option<String> {
+    task.last_result
+        .get("abstraction_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            task.artifact_key
+                .strip_prefix("abstraction_transfer::")
+                .and_then(|suffix| suffix.split("::").next())
+                .map(str::to_string)
+        })
 }
 
 fn is_formulaic_expression(expression: &str) -> bool {
@@ -3137,12 +5144,215 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
+fn abstraction_status_key(status: &AbstractionStatus) -> &'static str {
+    match status {
+        AbstractionStatus::Candidate => "candidate",
+        AbstractionStatus::EvalVerified => "eval_verified",
+        AbstractionStatus::TransferQueued => "transfer_queued",
+        AbstractionStatus::TransferVerified => "transfer_verified",
+        AbstractionStatus::Active => "active",
+        AbstractionStatus::Decayed => "decayed",
+        AbstractionStatus::Rejected => "rejected",
+    }
+}
+
+fn transfer_opportunity_status_counts(db: &Db) -> Result<Value> {
+    let mut stmt = db.conn().prepare(
+        "SELECT status, COUNT(*)
+         FROM transfer_opportunities
+         GROUP BY status",
+    )?;
+    let mut counts = serde_json::Map::new();
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (status, count) = row?;
+        counts.insert(status, json!(count));
+    }
+    Ok(Value::Object(counts))
+}
+
+fn transfer_opportunity_distance_counts(db: &Db) -> Result<Value> {
+    let mut stmt = db.conn().prepare(
+        "SELECT distance, COUNT(*)
+         FROM transfer_opportunities
+         GROUP BY distance",
+    )?;
+    let mut counts = serde_json::Map::new();
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (distance, count) = row?;
+        counts.insert(distance.to_lowercase(), json!(count));
+    }
+    Ok(Value::Object(counts))
+}
+
+fn active_abstraction_domain_counts(db: &Db) -> Result<Value> {
+    let mut stmt = db.conn().prepare(
+        "SELECT domain, COUNT(*)
+         FROM abstractions
+         WHERE status = 'Active'
+         GROUP BY domain
+         ORDER BY COUNT(*) DESC, domain ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(json!({
+            "domain": row.get::<_, String>(0)?,
+            "count": row.get::<_, i64>(1)?,
+        }))
+    })?;
+    let mut domains = Vec::new();
+    for row in rows {
+        domains.push(row?);
+    }
+    Ok(Value::Array(domains))
+}
+
+fn verified_transfer_pair_count(db: &Db) -> Result<u64> {
+    let count: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM (
+             SELECT DISTINCT source_domain, target_domain
+             FROM transfer_opportunities
+             WHERE status = 'verified'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
+}
+
+fn verified_transfer_distance_count(db: &Db, distance: &str) -> Result<u64> {
+    let count: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM transfer_opportunities
+         WHERE status = 'verified'
+           AND distance = ?1",
+        [distance],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
+}
+
+fn roadmap_stage(
+    id: &str,
+    score: f64,
+    passed: bool,
+    blockers: Vec<String>,
+    next_milestone: &str,
+) -> Value {
+    json!({
+        "id": id,
+        "score": round3(score.clamp(0.0, 1.0)),
+        "passed": passed,
+        "status": if passed { "met" } else if score >= 0.5 { "partial" } else { "blocked" },
+        "blockers": blockers,
+        "next_milestone": next_milestone,
+    })
+}
+
+fn prediction_ledger_summary(db: &Db) -> Result<Value> {
+    let total_count: i64 =
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM prediction_ledger", [], |row| {
+                row.get(0)
+            })?;
+    let high_surprise_count: i64 = db.conn().query_row(
+        "SELECT COUNT(*) FROM prediction_ledger WHERE surprise >= 1.0",
+        [],
+        |row| row.get(0),
+    )?;
+    let linked_count: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM prediction_ledger
+         WHERE abstraction_id IS NOT NULL
+            OR transfer_opportunity_id IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let linked_solved_count: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM prediction_ledger
+         WHERE solved = 1
+           AND (abstraction_id IS NOT NULL
+             OR transfer_opportunity_id IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut stmt = db.conn().prepare(
+        "SELECT domain, source_kind, expression, surprise, solved,
+                abstraction_id, transfer_opportunity_id, created_at
+         FROM prediction_ledger
+         ORDER BY created_at DESC
+         LIMIT 8",
+    )?;
+    let latest_rows = stmt.query_map([], |row| {
+        Ok(json!({
+            "domain": row.get::<_, String>(0)?,
+            "source_kind": row.get::<_, String>(1)?,
+            "expression": row.get::<_, String>(2)?,
+            "surprise": round3(row.get::<_, f64>(3)?),
+            "solved": row.get::<_, i64>(4)? != 0,
+            "abstraction_id": row.get::<_, Option<String>>(5)?,
+            "transfer_opportunity_id": row.get::<_, Option<String>>(6)?,
+            "created_at": row.get::<_, String>(7)?,
+        }))
+    })?;
+    let mut latest = Vec::new();
+    for row in latest_rows {
+        latest.push(row?);
+    }
+    Ok(json!({
+        "count": total_count,
+        "high_surprise_count": high_surprise_count,
+        "linked_count": linked_count,
+        "linked_solved_count": linked_solved_count,
+        "latest": latest,
+    }))
+}
+
+fn abstraction_transfer_task_flow(db: &Db) -> Result<Value> {
+    let total_count: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM learning_tasks
+         WHERE artifact_key LIKE 'abstraction_transfer::%'",
+        [],
+        |row| row.get(0),
+    )?;
+    let done_count: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM learning_tasks
+         WHERE artifact_key LIKE 'abstraction_transfer::%'
+           AND status = 'done'",
+        [],
+        |row| row.get(0),
+    )?;
+    let live_count: i64 = db.conn().query_row(
+        "SELECT COUNT(*)
+         FROM learning_tasks
+         WHERE artifact_key LIKE 'abstraction_transfer::%'
+           AND status IN ('pending','running')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(json!({
+        "total": total_count,
+        "done": done_count,
+        "live": live_count,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sare_ingest::WorldModelDelta;
     use sare_memory::{
-        Db, Episode, EpisodesRepo, GroundedSummary, LearningRepo, TransferStats, WorldModelRepo,
+        AbstractionKind, AbstractionOrigin, AbstractionRecord, AbstractionRepo, AbstractionStatus,
+        CausalLink, Db, Episode, EpisodesRepo, GroundedSummary, LearningRepo, TransferDistance,
+        TransferOpportunity, TransferStats, WorldModelRepo,
     };
 
     #[test]
@@ -3165,6 +5375,68 @@ mod tests {
         assert!(!artifacts.is_empty());
         assert!(repo.latest_snapshot("runtime").unwrap().is_some());
         assert!(!repo.pending_learning_tasks(20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn boot_refreshes_stale_goal_setter_progress_from_live_rates() {
+        let db = Db::open_in_memory().unwrap();
+        EpisodesRepo::new(&db)
+            .insert(&Episode::new(
+                "knowledge",
+                "fresh solved knowledge case",
+                true,
+            ))
+            .unwrap();
+        LearningRepo::new(&db)
+            .save_snapshot(
+                "goal_setter",
+                &json!({
+                    "achieved_count": 0,
+                    "generated_count": 1,
+                    "goals": [{
+                        "id": "goal_knowledge_stale",
+                        "domain": "knowledge",
+                        "description": "Improve knowledge solve rate from 0% to 20%",
+                        "target_solve_rate": 0.2,
+                        "current_solve_rate": 0.0,
+                        "status": "Active",
+                        "created_at": 0.0,
+                        "expires_at": 9999999999.0,
+                        "priority": 1.0,
+                        "curriculum_weight": 1.5
+                    }]
+                }),
+            )
+            .unwrap();
+
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+
+        let latest = LearningRepo::new(&db)
+            .latest_snapshot("goal_setter")
+            .unwrap()
+            .unwrap()
+            .payload;
+        let goals = latest
+            .get("goals")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let knowledge = goals
+            .into_iter()
+            .find(|goal| goal.get("domain").and_then(Value::as_str) == Some("knowledge"))
+            .unwrap();
+        assert_eq!(
+            knowledge.get("status").and_then(Value::as_str),
+            Some("Achieved")
+        );
+        assert_eq!(
+            knowledge.get("current_solve_rate").and_then(Value::as_f64),
+            Some(1.0)
+        );
     }
 
     #[test]
@@ -3347,6 +5619,9 @@ mod tests {
                     predicted_delta: None,
                     surprise: None,
                     avg_surprise: None,
+                    prediction_ledger_id: None,
+                    abstraction_id: None,
+                    transfer_opportunity_id: None,
                     transfer_outcome: None,
                     rescue_source: None,
                     error: None,
@@ -3374,6 +5649,9 @@ mod tests {
                     predicted_delta: None,
                     surprise: None,
                     avg_surprise: None,
+                    prediction_ledger_id: None,
+                    abstraction_id: None,
+                    transfer_opportunity_id: None,
                     transfer_outcome: None,
                     rescue_source: None,
                     error: None,
@@ -3401,6 +5679,9 @@ mod tests {
                     predicted_delta: None,
                     surprise: None,
                     avg_surprise: None,
+                    prediction_ledger_id: None,
+                    abstraction_id: None,
+                    transfer_opportunity_id: None,
                     transfer_outcome: None,
                     rescue_source: None,
                     error: None,
@@ -3449,7 +5730,9 @@ mod tests {
             ..GroundedFailureBreakdown::default()
         };
         assert!(breakdown.uncertainty_pressure_bonus() > 0);
-        orch.seed_uncertainty_tasks(&db, 4).unwrap();
+        let window = execution_quota_window(&db, 256).unwrap();
+        orch.seed_uncertainty_tasks(&db, 4, &window, &HashSet::new(), &[])
+            .unwrap();
 
         let repo = LearningRepo::new(&db);
         assert!(!repo
@@ -3501,6 +5784,9 @@ mod tests {
                     predicted_delta: None,
                     surprise: None,
                     avg_surprise: None,
+                    prediction_ledger_id: None,
+                    abstraction_id: None,
+                    transfer_opportunity_id: None,
                     transfer_outcome: None,
                     rescue_source: None,
                     error: None,
@@ -3528,6 +5814,9 @@ mod tests {
                     predicted_delta: None,
                     surprise: None,
                     avg_surprise: None,
+                    prediction_ledger_id: None,
+                    abstraction_id: None,
+                    transfer_opportunity_id: None,
                     transfer_outcome: None,
                     rescue_source: None,
                     error: None,
@@ -3951,6 +6240,348 @@ mod tests {
     }
 
     #[test]
+    fn truth_gate_blocks_domain_monoculture_even_with_unique_prompts() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        let repo = LearningRepo::new(&db);
+        repo.set_transfer_stats(&TransferStats {
+            runtime_transfer_attempts: 12,
+            runtime_transfer_successes: 10,
+            verified_transfer_runs: 8,
+            verified_transfer_successes: 7,
+            heldout_target_wins: 7,
+            heldout_target_tests: 8,
+        })
+        .unwrap();
+        repo.save_grounded_summary(&GroundedSummary {
+            tasks: 24,
+            successes: 22,
+            success_rate: 0.91,
+            payload: json!({"source": "test"}),
+        })
+        .unwrap();
+        for idx in 0..32 {
+            let mut episode = Episode::new(
+                "knowledge",
+                format!("knowledge case {idx} with a different phrasing"),
+                true,
+            );
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+
+        let truth_gate = orch.learning_truth_gate(&db).unwrap();
+        assert!(!truth_gate.passed);
+        assert!(truth_gate.unique_evidence.domain_monoculture_share >= 0.9);
+        assert!(truth_gate
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("too concentrated")));
+    }
+
+    #[test]
+    fn execution_quotas_reserve_room_for_novel_domains() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        for idx in 0..48 {
+            let mut episode = Episode::new(
+                "knowledge",
+                format!("Grounded relation check: In knowledge, case {idx}: invariant"),
+                true,
+            );
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+
+        let hot_tasks = (0..5).map(|idx| sare_memory::LearningTask {
+            task_key: format!("knowledge::{idx}"),
+            domain: "knowledge".into(),
+            expression: format!(
+                "Grounded relation check: In knowledge, identify one linked system constraint relationship and cite the supporting evidence: case {idx}"
+            ),
+            source_kind: "grounded_review".into(),
+            artifact_key: format!("artifact::knowledge::{idx}"),
+            suite_name: "grounded".into(),
+            priority: 3.0 - idx as f64 * 0.1,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        });
+        let technology_task = sare_memory::LearningTask {
+            task_key: "technology::1".into(),
+            domain: "technology".into(),
+            expression: "A request pipeline trades latency for throughput when batching is enabled"
+                .into(),
+            source_kind: "wikipedia".into(),
+            artifact_key: "artifact::technology::1".into(),
+            suite_name: "heldout".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+
+        let selected = orch
+            .apply_execution_quotas(
+                &db,
+                hot_tasks
+                    .chain(std::iter::once(technology_task.clone()))
+                    .collect::<Vec<_>>(),
+                3,
+            )
+            .unwrap();
+        assert!(selected.iter().any(|task| task.domain == "technology"));
+        assert!(
+            selected
+                .iter()
+                .filter(|task| task.domain == "knowledge")
+                .count()
+                <= 1
+        );
+    }
+
+    #[test]
+    fn execution_quotas_block_hot_canonical_seed_after_three_recent_solves() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        for _ in 0..3 {
+            let mut episode = Episode::new(
+                "technology",
+                "Explain the main bottleneck in a scaled queue system: queue depth rises when workers lag",
+                true,
+            );
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+        let hot_task = sare_memory::LearningTask {
+            task_key: "technology::queue-hot".into(),
+            domain: "technology".into(),
+            expression:
+                "Explain the main bottleneck in a scaled queue system: queue depth rises when workers lag"
+                    .into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::technology::queue-hot".into(),
+            suite_name: "heldout".into(),
+            priority: 5.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+        let novel_task = sare_memory::LearningTask {
+            task_key: "physics::novel".into(),
+            domain: "physics".into(),
+            expression: "Describe when kinetic energy rises as velocity increases".into(),
+            source_kind: "wikipedia".into(),
+            artifact_key: "artifact::physics::novel".into(),
+            suite_name: "heldout".into(),
+            priority: 1.2,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+
+        let selected = orch
+            .apply_execution_quotas(&db, vec![hot_task, novel_task.clone()], 2)
+            .unwrap();
+        assert!(!selected
+            .iter()
+            .any(|task| task.task_key == "technology::queue-hot"));
+        assert!(selected
+            .iter()
+            .any(|task| task.task_key == novel_task.task_key));
+    }
+
+    #[test]
+    fn novelty_gate_skips_semantically_near_recent_task() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        for problem in [
+            "Explain the main bottleneck in a scaled queue system when workers fall behind",
+            "Describe why queue latency spikes when service rate trails arrival rate",
+            "Why does backlog growth accelerate when worker throughput lags demand",
+        ] {
+            let mut episode = Episode::new("technology", problem, true);
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+        let near_task = sare_memory::LearningTask {
+            task_key: "technology::semantic-near".into(),
+            domain: "technology".into(),
+            expression:
+                "Explain the main bottleneck in a scaled service queue as backlog grows faster than workers drain it"
+                    .into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::technology::semantic-near".into(),
+            suite_name: "heldout".into(),
+            priority: 4.5,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+        let unrelated_task = sare_memory::LearningTask {
+            task_key: "encyclopedia::novel".into(),
+            domain: "encyclopedia".into(),
+            expression: "Explain one concrete case where river deltas expand over time".into(),
+            source_kind: "wikipedia".into(),
+            artifact_key: "artifact::encyclopedia::novel".into(),
+            suite_name: "heldout".into(),
+            priority: 0.8,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+
+        let selected = orch
+            .apply_execution_quotas(&db, vec![near_task, unrelated_task.clone()], 2)
+            .unwrap();
+        assert!(!selected
+            .iter()
+            .any(|task| task.task_key == "technology::semantic-near"));
+        assert!(selected
+            .iter()
+            .any(|task| task.task_key == unrelated_task.task_key));
+    }
+
+    #[test]
+    fn execution_quotas_reserve_exploit_novelty_and_repair_slots() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+
+        for idx in 0..24 {
+            let mut episode = Episode::new(
+                "knowledge",
+                format!("Grounded relation check: in knowledge, repeated replay case {idx}"),
+                true,
+            );
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+        for expr in [
+            "A cache warms after deploy and misses fall once the hot set stabilizes",
+            "A retry queue grows when transient failures are retried without backoff",
+            "A replica lags behind writes during bursts and catches up after pressure falls",
+            "A rate limiter must isolate tenant budgets to avoid starvation",
+            "A worker pool slows down when coordination cost exceeds added parallelism",
+            "A batch API trades latency for throughput when request coalescing is enabled",
+            "A shared lock creates contention when too many writers update one record",
+            "A background job needs version checks to avoid lost updates",
+        ] {
+            let mut episode = Episode::new(
+                "technology",
+                expr.to_string(),
+                true,
+            );
+            episode.metadata = json!({"source_kind": "inject_seed"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+
+        let repair_task = sare_memory::LearningTask {
+            task_key: "repair::logic".into(),
+            domain: "logic".into(),
+            expression:
+                "Grounded causal check: identify cause, effect, and mechanism for this logic claim: if the premise is false the implication still holds".into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::repair::logic".into(),
+            suite_name: "world_model_repair".into(),
+            priority: 3.1,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({"generator_kind": "world_model_repair"}),
+        };
+        let novelty_task = sare_memory::LearningTask {
+            task_key: "novelty::technology".into(),
+            domain: "technology".into(),
+            expression:
+                "A queue drains slower than arrivals when retry storms amplify transient errors".into(),
+            source_kind: "wikipedia".into(),
+            artifact_key: "artifact::novelty::technology".into(),
+            suite_name: "heldout".into(),
+            priority: 2.4,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+        let exploit_task = sare_memory::LearningTask {
+            task_key: "exploit::technology".into(),
+            domain: "technology".into(),
+            expression:
+                "A cooling controller must adjust fan speed when heat output rises faster than airflow capacity".into(),
+            source_kind: "inject_seed".into(),
+            artifact_key: "artifact::exploit::technology".into(),
+            suite_name: "inject_seed".into(),
+            priority: 2.2,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+        let hot_task = sare_memory::LearningTask {
+            task_key: "hot::knowledge".into(),
+            domain: "knowledge".into(),
+            expression:
+                "Grounded relation check: in knowledge, repeated replay case 99".into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::hot::knowledge".into(),
+            suite_name: "grounded".into(),
+            priority: 4.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        };
+
+        let selected = orch
+            .apply_execution_quotas(
+                &db,
+                vec![hot_task, repair_task.clone(), novelty_task.clone(), exploit_task.clone()],
+                3,
+            )
+            .unwrap();
+        assert_eq!(selected.len(), 3);
+        assert!(selected.iter().any(|task| task.task_key == repair_task.task_key));
+        assert!(selected.iter().any(|task| task.task_key == novelty_task.task_key));
+        assert!(selected.iter().any(|task| task.task_key == exploit_task.task_key));
+    }
+
+    #[test]
     fn learning_live_exposes_truth_gate() {
         let db = Db::open_in_memory().unwrap();
         let mut orch = Orchestrator::new(OrchestratorConfig {
@@ -3963,5 +6594,643 @@ mod tests {
         assert!(live.get("truth_gate").is_some());
         assert!(live.get("grounded_failure_breakdown").is_some());
         assert!(live.get("developmental_curriculum").is_some());
+    }
+
+    #[test]
+    fn workspace_focus_history_is_exposed_in_learning_live() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+
+        orch.set_workspace_focus(
+            &db,
+            Some(WorkspaceFocus {
+                module: "GoalSetter".into(),
+                domain: Some("knowledge".into()),
+                source_kind: Some("goal_setter".into()),
+                score: 0.91,
+                content: json!({"domain": "knowledge", "source_kind": "goal_setter"}),
+            }),
+        )
+        .unwrap();
+        orch.set_workspace_focus(
+            &db,
+            Some(WorkspaceFocus {
+                module: "Frontier".into(),
+                domain: Some("technology".into()),
+                source_kind: Some("failure_replay".into()),
+                score: 0.87,
+                content: json!({"domain": "technology", "source_kind": "failure_replay"}),
+            }),
+        )
+        .unwrap();
+
+        let live = orch.learning_live(&db).unwrap();
+        let history = live
+            .get("recent_workspace_winners")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0].get("module").and_then(Value::as_str),
+            Some("Frontier")
+        );
+        assert_eq!(
+            history[1].get("module").and_then(Value::as_str),
+            Some("GoalSetter")
+        );
+    }
+
+    #[test]
+    fn brain_snapshot_exposes_generalization_summary() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        let repo = AbstractionRepo::new(&db);
+        repo.upsert(&AbstractionRecord {
+            id: "abstraction::technology::identity".into(),
+            kind: AbstractionKind::ConceptSchema,
+            status: AbstractionStatus::Active,
+            origin: AbstractionOrigin::GroundedSolver,
+            canonical_form: "bottleneck -> tradeoff -> stabilizer".into(),
+            description: "technology mechanism frame".into(),
+            domain: "technology".into(),
+            source_domains: vec!["technology".into()],
+            representation_family: "grounded".into(),
+            structural_role: Some("dependency".into()),
+            prerequisites: vec![],
+            invariants: vec!["throughput_limited".into()],
+            support_count: 3,
+            eval_pass_rate: 1.0,
+            transfer_pass_rate: 0.5,
+            retention_pass_rate: 0.0,
+            confidence: 0.8,
+            novelty: 0.4,
+            reuse_count: 1,
+            failure_count: 0,
+            last_verified_at: Some(Utc::now().to_rfc3339()),
+            last_transfer_at: None,
+            last_used_at: None,
+            payload: json!({"frame": "mechanism"}),
+        })
+        .unwrap();
+        repo.upsert_transfer(&TransferOpportunity {
+            id: "transfer::technology::physics".into(),
+            abstraction_id: "abstraction::technology::identity".into(),
+            source_domain: "technology".into(),
+            target_domain: "physics".into(),
+            target_representation_family: "causal".into(),
+            mapping: json!({"pressure": "queue_depth"}),
+            expected_invariants: vec!["throughput_limited".into()],
+            distance: TransferDistance::Mid,
+            confidence: 0.72,
+            status: "pending".into(),
+            generated_from: "analogy".into(),
+            created_at: Utc::now().to_rfc3339(),
+            last_attempt_at: None,
+        })
+        .unwrap();
+
+        let brain = orch.brain_snapshot(&db, None).unwrap();
+        let health = brain
+            .generalization
+            .get("generalization_health")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert_eq!(health.get("active_count").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            health.get("pending_transfer_count").and_then(Value::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn worker_ticks_do_not_require_other_workers_to_be_healthy() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        orch.worker_states
+            .get_mut(&WorkerKind::Transfer)
+            .unwrap()
+            .note_failure("synthetic test failure");
+
+        let snapshots = orch.tick_workers(&db, 8, None).unwrap();
+        assert_eq!(snapshots.len(), 7);
+        assert!(snapshots
+            .iter()
+            .any(|snapshot| snapshot.worker == WorkerKind::Planner));
+        assert!(snapshots
+            .iter()
+            .any(|snapshot| snapshot.worker == WorkerKind::Learner));
+    }
+
+    #[test]
+    fn orchestrator_commits_effects_from_multiple_workers_deterministically() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+
+        let snapshots = orch.tick_workers(&db, 8, None).unwrap();
+        let proposals = orch.collect_worker_proposals(&snapshots);
+        let resolution_a = orch.resolve_competition(&db, &proposals, 8);
+        let resolution_b = orch.resolve_competition(&db, &proposals, 8);
+        assert_eq!(resolution_a, resolution_b);
+
+        orch.commit_effects(&db, &snapshots, &resolution_a).unwrap();
+        let worker_supervision = LearningRepo::new(&db)
+            .latest_snapshot("worker_supervision")
+            .unwrap()
+            .unwrap();
+        let workers = worker_supervision
+            .payload
+            .get("workers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(workers.len(), 7);
+    }
+
+    #[test]
+    fn worker_budget_shifts_toward_world_model_when_truth_gate_is_blocked() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        for _ in 0..24 {
+            let mut episode = Episode::new(
+                "technology",
+                "Explain the main bottleneck in a scaled queue system: queue depth rises when workers lag",
+                true,
+            );
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+        let proposals = vec![
+            WorkerProposal {
+                worker: WorkerKind::WorldModel,
+                action: "revise_world_model".into(),
+                priority: 0.34,
+                payload: json!({"weak_causal_links": 4}),
+            },
+            WorkerProposal {
+                worker: WorkerKind::Synthesizer,
+                action: "mine_frontier_synthesis".into(),
+                priority: 0.22,
+                payload: json!({"aged_sources": 0}),
+            },
+        ];
+
+        let resolution = orch.resolve_competition(&db, &proposals, 8);
+        let world_model_selected = resolution
+            .get("world_model")
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let synthesizer_selected = resolution
+            .get("synthesizer")
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(world_model_selected.len(), 1);
+        assert_eq!(synthesizer_selected.len(), 0);
+    }
+
+    #[test]
+    fn execution_backpressure_obsoletes_zero_solve_hot_canonical() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        let repo = LearningRepo::new(&db);
+        let prompt = "Explain the main bottleneck, tradeoff, and stabilizing mechanism in this system: A service scales worker count with queue depth but pays coordination cost at high concurrency";
+        repo.upsert_learning_task(&sare_memory::LearningTask {
+            task_key: "technology::hot".into(),
+            domain: "technology".into(),
+            expression: prompt.into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::technology::hot".into(),
+            suite_name: "heldout".into(),
+            priority: 3.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .unwrap();
+        repo.upsert_learning_task(&sare_memory::LearningTask {
+            task_key: "physics::cold".into(),
+            domain: "physics".into(),
+            expression: "Explain when acceleration rises with force".into(),
+            source_kind: "wikipedia".into(),
+            artifact_key: "artifact::physics::cold".into(),
+            suite_name: "heldout".into(),
+            priority: 1.2,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .unwrap();
+        for _ in 0..4 {
+            let mut episode = Episode::new("technology", prompt, false);
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+
+        let obsoleted = orch.apply_execution_backpressure(&db).unwrap();
+        assert_eq!(obsoleted, 1);
+        assert_eq!(
+            repo.learning_task("technology::hot")
+                .unwrap()
+                .unwrap()
+                .status,
+            "obsolete"
+        );
+        assert_eq!(
+            repo.learning_task("physics::cold").unwrap().unwrap().status,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn worker_budget_pauses_learner_under_persistent_hotspot_pressure() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        for _ in 0..24 {
+            let mut episode = Episode::new(
+                "technology",
+                "Explain the main bottleneck in a scaled queue system: queue depth rises when workers lag",
+                false,
+            );
+            episode.metadata = json!({"source_kind": "grounded_review"});
+            EpisodesRepo::new(&db).insert(&episode).unwrap();
+        }
+        let proposals = vec![
+            WorkerProposal {
+                worker: WorkerKind::Learner,
+                action: "execute_cycle_batch".into(),
+                priority: 0.72,
+                payload: json!({"pending": 8}),
+            },
+            WorkerProposal {
+                worker: WorkerKind::WorldModel,
+                action: "revise_world_model".into(),
+                priority: 0.34,
+                payload: json!({"weak_causal_links": 4}),
+            },
+            WorkerProposal {
+                worker: WorkerKind::Transfer,
+                action: "verify_abstractions".into(),
+                priority: 0.82,
+                payload: json!({"eval_verified": 4}),
+            },
+            WorkerProposal {
+                worker: WorkerKind::Transfer,
+                action: "spawn_transfer_tasks".into(),
+                priority: 0.86,
+                payload: json!({"pending_transfer": 7}),
+            },
+        ];
+
+        let resolution = orch.resolve_competition(&db, &proposals, 8);
+        let learner_selected = resolution
+            .get("learner")
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let transfer_selected = resolution
+            .get("transfer")
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let world_model_selected = resolution
+            .get("world_model")
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        assert!(learner_selected.is_empty());
+        assert_eq!(transfer_selected.len(), 2);
+        assert_eq!(world_model_selected.len(), 1);
+    }
+
+    #[test]
+    fn compact_pending_queue_obsoletes_semantically_near_replay_tasks() {
+        let db = Db::open_in_memory().unwrap();
+        let orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        let repo = LearningRepo::new(&db);
+        repo.upsert_learning_task(&sare_memory::LearningTask {
+            task_key: "technology::dup_a".into(),
+            domain: "technology".into(),
+            expression: "A request pipeline trades latency for throughput when batching is enabled"
+                .into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::technology::dup_a".into(),
+            suite_name: "heldout".into(),
+            priority: 2.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .unwrap();
+        repo.upsert_learning_task(&sare_memory::LearningTask {
+            task_key: "technology::dup_b".into(),
+            domain: "technology".into(),
+            expression:
+                "A request pipeline trades latency for throughput when batching is enabled under load"
+                    .into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::technology::dup_b".into(),
+            suite_name: "heldout".into(),
+            priority: 1.5,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .unwrap();
+        repo.upsert_learning_task(&sare_memory::LearningTask {
+            task_key: "physics::keep".into(),
+            domain: "physics".into(),
+            expression: "Explain when acceleration rises with force".into(),
+            source_kind: "wikipedia".into(),
+            artifact_key: "artifact::physics::keep".into(),
+            suite_name: "heldout".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .unwrap();
+
+        let compacted = orch.compact_pending_learning_queue(&db).unwrap();
+
+        assert_eq!(compacted, 1);
+        assert_eq!(
+            repo.learning_task("technology::dup_a")
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+        assert_eq!(
+            repo.learning_task("technology::dup_b")
+                .unwrap()
+                .unwrap()
+                .status,
+            "obsolete"
+        );
+        assert_eq!(
+            repo.learning_task("physics::keep").unwrap().unwrap().status,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn policy_pause_escape_hatch_forces_learner_after_repeated_pauses() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        let repo = LearningRepo::new(&db);
+        repo.upsert_learning_task(&sare_memory::LearningTask {
+            task_key: "physics::novel".into(),
+            domain: "physics".into(),
+            expression: "Explain when acceleration rises with force".into(),
+            source_kind: "wikipedia".into(),
+            artifact_key: "artifact::physics::novel".into(),
+            suite_name: "heldout".into(),
+            priority: 1.2,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .unwrap();
+        orch.policy_pause_streak = 2;
+
+        let mut resolution = json!({
+            "learner": {
+                "budget": {"worker": "Learner", "max_commits": 0},
+                "selected": []
+            }
+        });
+        orch.apply_policy_pause_escape_hatch(&db, &mut resolution, 8, 0)
+            .unwrap();
+
+        let learner_selected = resolution
+            .get("learner")
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(learner_selected.len(), 1);
+        assert_eq!(
+            learner_selected[0]
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            "execute_cycle_batch"
+        );
+        assert_eq!(
+            learner_selected[0]
+                .get("payload")
+                .and_then(|value| value.get("forced_novelty_escape"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn policy_pause_escape_hatch_triggers_earlier_after_compaction() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        let repo = LearningRepo::new(&db);
+        repo.upsert_learning_task(&sare_memory::LearningTask {
+            task_key: "technology::novel".into(),
+            domain: "technology".into(),
+            expression: "Explain when throughput falls as coordination cost rises".into(),
+            source_kind: "transfer_probe".into(),
+            artifact_key: "artifact::technology::novel".into(),
+            suite_name: "heldout".into(),
+            priority: 1.1,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({}),
+        })
+        .unwrap();
+        orch.policy_pause_streak = 1;
+
+        let mut resolution = json!({
+            "learner": {
+                "budget": {"worker": "Learner", "max_commits": 0},
+                "selected": []
+            }
+        });
+        orch.apply_policy_pause_escape_hatch(&db, &mut resolution, 8, 4)
+            .unwrap();
+
+        let learner_selected = resolution
+            .get("learner")
+            .and_then(|value| value.get("selected"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(learner_selected.len(), 1);
+        assert_eq!(
+            learner_selected[0]
+                .get("payload")
+                .and_then(|value| value.get("escape_threshold"))
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            learner_selected[0]
+                .get("payload")
+                .and_then(|value| value.get("compacted_pending"))
+                .and_then(Value::as_u64),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn repair_world_model_domains_processes_actionable_gap_domains() {
+        let db = Db::open_in_memory().unwrap();
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            role: RuntimeRole::Daemon,
+            ..OrchestratorConfig::default()
+        });
+        orch.boot(&db).unwrap();
+        let repo = WorldModelRepo::new(&db);
+        repo.upsert_causal(&CausalLink {
+            domain: "technology".into(),
+            cause: "queue_depth".into(),
+            effect: "latency".into(),
+            mechanism: "contention".into(),
+            confidence: 0.62,
+            evidence_count: 1,
+            last_observed: Some(Utc::now()),
+        })
+        .unwrap();
+        repo.upsert_causal(&CausalLink {
+            domain: "technology".into(),
+            cause: "worker_count".into(),
+            effect: "coordination_cost".into(),
+            mechanism: "contention".into(),
+            confidence: 0.68,
+            evidence_count: 2,
+            last_observed: Some(Utc::now()),
+        })
+        .unwrap();
+        repo.upsert_fact(&sare_memory::Fact {
+            domain: "technology".into(),
+            subject: "queue_depth".into(),
+            predicate: "causes".into(),
+            value: "latency".into(),
+            key: "technology::queue_depth::latency".into(),
+            confidence: 0.98,
+            trust: 0.98,
+            evidence_for: 10,
+            evidence_against: 0,
+            strength: "observed".into(),
+            valid_until: None,
+            source: "test".into(),
+        })
+        .unwrap();
+        repo.upsert_fact(&sare_memory::Fact {
+            domain: "technology".into(),
+            subject: "worker_count".into(),
+            predicate: "raises".into(),
+            value: "coordination_cost".into(),
+            key: "technology::worker_count::coordination_cost".into(),
+            confidence: 0.98,
+            trust: 0.98,
+            evidence_for: 10,
+            evidence_against: 0,
+            strength: "observed".into(),
+            valid_until: None,
+            source: "test".into(),
+        })
+        .unwrap();
+        repo.upsert_fact(&sare_memory::Fact {
+            domain: "technology".into(),
+            subject: "burst_load".into(),
+            predicate: "increases".into(),
+            value: "replica_lag".into(),
+            key: "technology::burst_load::replica_lag".into(),
+            confidence: 0.98,
+            trust: 0.98,
+            evidence_for: 10,
+            evidence_against: 0,
+            strength: "observed".into(),
+            valid_until: None,
+            source: "test".into(),
+        })
+        .unwrap();
+
+        let summary = orch.repair_world_model_domains(&db, 3).unwrap();
+        assert_eq!(
+            summary
+                .get("domains_processed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            1
+        );
+        let processed = summary
+            .get("domains")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            processed
+                .first()
+                .and_then(|entry| entry.get("domain"))
+                .and_then(Value::as_str),
+            Some("technology")
+        );
+        assert_eq!(repo.schema_count().unwrap(), 1);
     }
 }

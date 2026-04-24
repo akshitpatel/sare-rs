@@ -14,6 +14,11 @@ use std::collections::HashMap;
 
 use sare_memory::{Db, EpisodesRepo};
 
+use crate::generalization::{
+    AbstractionEvidence, AbstractionKind, AbstractionOrigin, GeneralizationEngine,
+    ProposedAbstraction,
+};
+
 // ── Core types ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -80,10 +85,11 @@ impl ReflectionEngine {
         let episodes = EpisodesRepo::new(db).recent_successes(200)?;
         let mut counts = std::collections::BTreeMap::<(String, String), usize>::new();
         for ep in episodes {
-            if ep.transforms.len() < 2 {
+            let cleaned = cleaned_transform_steps(&ep.transforms);
+            if cleaned.len() < 2 {
                 continue;
             }
-            let chain = ep.transforms.join(" -> ");
+            let chain = cleaned.join(" -> ");
             *counts.entry((ep.domain.clone(), chain)).or_default() += 1;
         }
         let mut out: Vec<MacroSuggestion> = counts
@@ -187,13 +193,14 @@ impl ReflectionEngine {
         let mut rule_patterns: HashMap<(String, String, String), usize> = HashMap::new();
 
         for ep in &episodes {
-            for t in &ep.transforms {
+            let cleaned = cleaned_transform_steps(&ep.transforms);
+            for t in &cleaned {
                 *transform_counts.entry(t.clone()).or_default() += 1;
             }
 
             // Step 3.3: Mine concrete symbolic rules from the trace
             // This is the "Induction" phase.
-            let trace = episodes_to_trace(&ep.transforms); // Placeholder logic for now
+            let trace = episodes_to_trace(&cleaned); // Placeholder logic for now
             let domain_rules = self.extract_rules(&ep.domain, &trace);
             for rule in domain_rules {
                 *rule_patterns
@@ -223,6 +230,79 @@ impl ReflectionEngine {
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
             rusqlite::params![payload.to_string()],
         )?;
+
+        let generalization = GeneralizationEngine::new(db);
+        for suggestion in self.macro_suggestions(db, 16)? {
+            let chain = suggestion.transform_chain.join(" -> ");
+            let proposed = ProposedAbstraction {
+                kind: AbstractionKind::ProcedureSchema,
+                origin: AbstractionOrigin::Reflection,
+                canonical_form: chain.clone(),
+                description: format!("macro chain {}", suggestion.name),
+                domain: suggestion.domain.clone(),
+                representation_family: "symbolic".into(),
+                structural_role: None,
+                prerequisites: suggestion.transform_chain.clone(),
+                invariants: vec!["step_order_preserved".into()],
+                evidence: vec![AbstractionEvidence {
+                    abstraction_id: String::new(),
+                    evidence_kind: "macro".into(),
+                    domain: suggestion.domain.clone(),
+                    episode_uuid: None,
+                    task_key: Some(suggestion.name.clone()),
+                    artifact_key: None,
+                    support_weight: suggestion.support as f64,
+                    metadata: serde_json::json!({
+                        "support": suggestion.support,
+                        "confidence": suggestion.confidence,
+                        "transform_chain": suggestion.transform_chain,
+                    }),
+                }],
+                payload: serde_json::json!({
+                    "name": suggestion.name,
+                    "support": suggestion.support,
+                    "confidence": suggestion.confidence,
+                    "transform_chain": suggestion.transform_chain,
+                }),
+            };
+            let _ = generalization.upsert_candidate(&proposed)?;
+        }
+
+        for ((lhs, transform, rhs), support) in &rule_patterns {
+            let proposed = ProposedAbstraction {
+                kind: AbstractionKind::ConceptSchema,
+                origin: AbstractionOrigin::Reflection,
+                canonical_form: format!("{lhs} --{transform}--> {rhs}"),
+                description: format!("trace rule pattern {transform}"),
+                domain: infer_rule_domain(transform, &episodes),
+                representation_family: "symbolic".into(),
+                structural_role: crate::analogy::classify_role(transform).map(str::to_string),
+                prerequisites: vec![transform.clone()],
+                invariants: vec!["trace_pattern_repeats".into()],
+                evidence: vec![AbstractionEvidence {
+                    abstraction_id: String::new(),
+                    evidence_kind: "rule".into(),
+                    domain: infer_rule_domain(transform, &episodes),
+                    episode_uuid: None,
+                    task_key: Some(transform.clone()),
+                    artifact_key: None,
+                    support_weight: *support as f64,
+                    metadata: serde_json::json!({
+                        "lhs": lhs,
+                        "rhs": rhs,
+                        "transform": transform,
+                        "support": support,
+                    }),
+                }],
+                payload: serde_json::json!({
+                    "lhs": lhs,
+                    "rhs": rhs,
+                    "transform": transform,
+                    "support": support,
+                }),
+            };
+            let _ = generalization.upsert_candidate(&proposed)?;
+        }
         Ok(ordered_ids)
     }
 
@@ -279,7 +359,7 @@ impl ReflectionEngine {
             .unwrap_or_default();
         let mut counts: HashMap<String, usize> = HashMap::new();
         for ep in &episodes {
-            for t in &ep.transforms {
+            for t in cleaned_transform_steps(&ep.transforms) {
                 *counts.entry(t.clone()).or_default() += 1;
             }
         }
@@ -331,6 +411,76 @@ impl ReflectionEngine {
             score,
         }
     }
+}
+
+fn infer_rule_domain(transform: &str, episodes: &[sare_memory::Episode]) -> String {
+    episodes
+        .iter()
+        .find(|ep| ep.transforms.iter().any(|step| step == transform))
+        .map(|ep| ep.domain.clone())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn cleaned_transform_steps(transforms: &[String]) -> Vec<String> {
+    transforms
+        .iter()
+        .map(|step| step.trim())
+        .filter(|step| is_promotable_transform_step(step))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn is_promotable_transform_step(step: &str) -> bool {
+    let step = step.trim();
+    if step.is_empty() {
+        return false;
+    }
+    let lower = step.to_ascii_lowercase();
+    match lower.as_str() {
+        "semantic_grounding"
+        | "semantic_router_reject"
+        | "beam_search"
+        | "mcts"
+        | "greedy"
+        | "parse_error"
+        | "oracle"
+        | "retrieval"
+        | "search" => return false,
+        _ => {}
+    }
+    let meta_prefixes = [
+        "kb:",
+        "retrieval:",
+        "llm:",
+        "oracle:",
+        "search:",
+        "astar:",
+        "beam:",
+        "hint:",
+        "template:",
+        "memory:",
+        "fallback:",
+        "known_answer:",
+    ];
+    if meta_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
+        return false;
+    }
+    let meta_tokens = [
+        "template",
+        "replay",
+        "retrieval",
+        "known_answer",
+        "oracle",
+        "fallback",
+        "beam_search",
+        "astar",
+        "kb_hit",
+        "memory_hit",
+        "lookup",
+        "search_result",
+        "hinted",
+    ];
+    !meta_tokens.iter().any(|token| lower.contains(token))
 }
 
 fn episodes_to_trace(transforms: &[String]) -> Vec<(String, String, String)> {
@@ -427,5 +577,28 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "r1");
         assert!(results[0].valid); // prior >= 0.5 → valid stub
+    }
+
+    #[test]
+    fn promoted_rules_summary_excludes_strategy_labels() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = EpisodesRepo::new(&db);
+        let mut ep = Episode::new("technology", "cache warmup", true);
+        ep.steps = 3;
+        ep.final_energy = Some(0.1);
+        ep.transforms = vec![
+            "semantic_grounding".into(),
+            "beam_search".into(),
+            "cache_identity_fold".into(),
+        ];
+        repo.insert(&ep).unwrap();
+
+        let order = ReflectionEngine.extract_and_promote(&db).unwrap();
+        assert_eq!(order, vec!["cache_identity_fold".to_string()]);
+
+        let summary = ReflectionEngine.promoted_rules_summary(&db);
+        let rules = summary["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["transform_id"], "cache_identity_fold");
     }
 }

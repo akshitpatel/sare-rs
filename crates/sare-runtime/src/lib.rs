@@ -26,6 +26,7 @@ pub mod evolver;
 pub mod fact_inference;
 pub mod forgetting_prevention;
 pub mod frontier_manager;
+pub mod generalization;
 pub mod global_workspace;
 pub mod goal_setter;
 pub mod hippocampus;
@@ -49,9 +50,11 @@ pub mod social;
 pub mod solver;
 pub mod synthesizer;
 pub mod task_generator;
+pub mod text_hygiene;
 pub mod trainer;
 pub mod value_head;
 pub mod verifier;
+pub mod workers;
 pub mod working_attention;
 pub mod working_memory;
 pub mod world;
@@ -71,13 +74,21 @@ pub use developmental_curriculum::{DevelopmentalCurriculum, DomainNode, LearnerS
 pub use domain_discovery::{DiscoveredDomain, DomainDiscoverer};
 pub use embeddings::EmbeddingsIndex;
 pub use eval_harness::{
+    AbstractionEvalItem, AbstractionEvalProblem, AbstractionEvalReport, AbstractionEvalRunner,
     DomainBreakdown, EvalItem, EvalProblem, EvalReport, EvalRunner, GroundedEvalItem,
-    GroundedEvalProblem, GroundedEvalReport, GroundedEvalRunner, GROUNDED_SUITE_V1, SUITE_V1,
+    GroundedEvalProblem, GroundedEvalReport, GroundedEvalRunner, TransferEvalItem,
+    TransferEvalProblem, TransferEvalReport, TransferEvalRunner, ABSTRACTION_SUITE_V1,
+    GROUNDED_SUITE_V1, SUITE_V1, TRANSFER_SUITE_V1,
 };
 pub use event_bus::{get_event_bus, init_event_bus, publish, subscribe, EventBus};
 pub use evolver::{EvolverCycleReport, EvolverEngine, EvolverState};
 pub use forgetting_prevention::ForgettingPrevention;
 pub use frontier_manager::FrontierManager;
+pub use generalization::{
+    AbstractionEvidence, AbstractionKind, AbstractionOrigin, AbstractionRecord, AbstractionStatus,
+    CognitiveSignal, CycleIntent, EffectKind, EffectProposal, GeneralizationEngine,
+    PredictionLedgerEntry, ProposedAbstraction, SignalKind, TransferDistance, TransferOpportunity,
+};
 pub use global_workspace::{
     init_global_workspace, AttentionBid, GlobalWorkspace, WorkspaceMetrics,
 };
@@ -122,6 +133,12 @@ pub use value_head::{
 pub use verifier::{
     CandidateVerifier, VerificationBucket, VerificationDetails, VerificationReport,
     VerificationSummary,
+};
+pub use workers::{
+    default_worker_states, worker_budget, worker_kinds, AcquisitionWorker, LearnerWorker,
+    PlannerWorker, RetentionWorker, SynthesizerWorker, TransferWorker, WorkerBacklog,
+    WorkerDecisionBudget, WorkerHealth, WorkerKind, WorkerProposal, WorkerRuntimeState,
+    WorkerSignal, WorkerSignalKind, WorkerSnapshot, WorldModelWorker,
 };
 pub use working_attention::{
     train_working_attention_model, WorkingAttentionModel, WorkingAttentionTrainReport,

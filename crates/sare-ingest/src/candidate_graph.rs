@@ -147,13 +147,22 @@ pub struct CandidateInconsistency {
 }
 
 fn extract_fact_candidates(chunk: &str) -> Vec<CandidateFact> {
+    if is_noisy_candidate_text(chunk) {
+        return Vec::new();
+    }
     let lower = chunk.to_ascii_lowercase();
     let pairs = [(" is ", "is"), (" are ", "are"), (" means ", "means")];
     for (needle, predicate) in pairs {
         if let Some((lhs, _rhs)) = lower.split_once(needle) {
             let subject = chunk[..lhs.len()].trim();
             let value = chunk[(lhs.len() + needle.len())..].trim();
-            if subject.len() >= 2 && value.len() >= 2 {
+            if subject.len() >= 2
+                && value.len() >= 2
+                && subject.len() <= 140
+                && value.len() <= 220
+                && !is_noisy_candidate_text(subject)
+                && !is_noisy_candidate_text(value)
+            {
                 return vec![CandidateFact {
                     domain: infer_domain_from_text(chunk),
                     subject: subject.to_string(),
@@ -169,7 +178,7 @@ fn extract_fact_candidates(chunk: &str) -> Vec<CandidateFact> {
 
 fn extract_task_candidates(chunk: &str) -> Vec<CandidateTask> {
     let trimmed = chunk.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_noisy_candidate_text(trimmed) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -183,6 +192,9 @@ fn extract_task_candidates(chunk: &str) -> Vec<CandidateTask> {
 }
 
 fn extract_relation_candidates(chunk: &str) -> Vec<CandidateRelation> {
+    if is_noisy_candidate_text(chunk) {
+        return Vec::new();
+    }
     let patterns = [(" relates to ", "relates_to"), (" maps to ", "maps_to")];
     for (needle, rel) in patterns {
         if let Some((lhs, _rhs)) = chunk.to_ascii_lowercase().split_once(needle) {
@@ -203,6 +215,9 @@ fn extract_relation_candidates(chunk: &str) -> Vec<CandidateRelation> {
 }
 
 fn extract_semantic_equivalence_candidates(chunk: &str) -> Vec<CandidateSemanticEquivalence> {
+    if is_noisy_candidate_text(chunk) {
+        return Vec::new();
+    }
     let patterns = [
         (" means ", "means"),
         (" is another name for ", "alias"),
@@ -231,6 +246,9 @@ fn extract_semantic_equivalence_candidates(chunk: &str) -> Vec<CandidateSemantic
 }
 
 fn extract_explanation_candidates(chunk: &str) -> Vec<CandidateExplanation> {
+    if is_noisy_candidate_text(chunk) {
+        return Vec::new();
+    }
     let lower = chunk.to_ascii_lowercase();
     let patterns = [
         (" explains why ", "explains_why"),
@@ -243,7 +261,13 @@ fn extract_explanation_candidates(chunk: &str) -> Vec<CandidateExplanation> {
         if let Some((lhs, _rhs)) = lower.split_once(needle) {
             let subject = chunk[..lhs.len()].trim();
             let explanation = chunk[(lhs.len() + needle.len())..].trim();
-            if subject.len() >= 3 && explanation.len() >= 3 {
+            if subject.len() >= 3
+                && explanation.len() >= 3
+                && subject.len() <= 140
+                && explanation.len() <= 220
+                && !is_noisy_candidate_text(subject)
+                && !is_noisy_candidate_text(explanation)
+            {
                 return vec![CandidateExplanation {
                     domain: infer_domain_from_text(chunk),
                     subject: subject.to_string(),
@@ -258,6 +282,9 @@ fn extract_explanation_candidates(chunk: &str) -> Vec<CandidateExplanation> {
 }
 
 fn extract_causal_candidates(chunk: &str) -> Vec<CandidateCausalClaim> {
+    if is_noisy_candidate_text(chunk) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let patterns = [
         (" because ", "because"),
@@ -270,7 +297,13 @@ fn extract_causal_candidates(chunk: &str) -> Vec<CandidateCausalClaim> {
         if let Some((lhs, _rhs)) = chunk.to_ascii_lowercase().split_once(needle) {
             let cause = chunk[..lhs.len()].trim();
             let effect = chunk[(lhs.len() + needle.len())..].trim();
-            if cause.len() >= 2 && effect.len() >= 2 {
+            if cause.len() >= 2
+                && effect.len() >= 2
+                && cause.len() <= 220
+                && effect.len() <= 220
+                && !is_noisy_candidate_text(cause)
+                && !is_noisy_candidate_text(effect)
+            {
                 out.push(CandidateCausalClaim {
                     domain: infer_domain_from_text(chunk),
                     cause: cause.to_string(),
@@ -299,6 +332,9 @@ fn extract_causal_candidates(chunk: &str) -> Vec<CandidateCausalClaim> {
 
 fn extract_procedure_candidates(chunk: &str) -> Vec<CandidateProcedure> {
     let lower = chunk.to_ascii_lowercase();
+    if is_noisy_candidate_text(chunk) {
+        return Vec::new();
+    }
     let delimited_steps: Vec<String> = chunk
         .split([',', ';'])
         .map(str::trim)
@@ -343,6 +379,32 @@ fn extract_procedure_candidates(chunk: &str) -> Vec<CandidateProcedure> {
         }];
     }
     Vec::new()
+}
+
+fn is_noisy_candidate_text(text: &str) -> bool {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalized.to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 480 {
+        return true;
+    }
+    if lower.starts_with("solution means ") || lower.starts_with("problem means ") {
+        return true;
+    }
+    [
+        "problem statement",
+        "solution strategy",
+        "step-by-step solution",
+        "step by step solution",
+        "final answer",
+        "key variables and constraints",
+        "rewrite the problem in clear terms",
+        "show each mathematical step",
+        "include intermediate calculations",
+        "we will solve for",
+        "to verify the answer",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn extract_analogy_candidates(chunk: &str) -> Vec<CandidateAnalogy> {
@@ -729,5 +791,18 @@ mod tests {
             infer_domain_from_text("first install the package, then configure the service"),
             "procedural"
         );
+    }
+
+    #[test]
+    fn graph_skips_worked_solution_scaffold_chunks() {
+        let graph = CandidateGraph::from_chunks(
+            &PathBuf::from("sample.json"),
+            &[String::from(
+                "### 1. Problem Statement Solve x. Solution Strategy: We will solve for y and then convert back to x. Final Answer: 4",
+            )],
+        );
+        assert!(graph.explanations.is_empty());
+        assert!(graph.causal_claims.is_empty());
+        assert!(graph.facts.is_empty());
     }
 }

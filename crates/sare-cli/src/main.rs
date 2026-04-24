@@ -7,13 +7,14 @@ use sare_ingest::{
     import_python_learning_dir, import_world_model, WorldModelDelta,
 };
 use sare_memory::{
-    default_db_path, ConceptFormationRepo, Db, EpisodesRepo, RuntimeRole, WorldModelRepo,
+    default_db_path, ConceptFormationRepo, Db, EpisodesRepo, LearningRepo, RuntimeRole,
+    WorldModelRepo,
 };
 use sare_runtime::{
     train_residual_mlp, train_value_head, AutonomyConfig, CandidateVerifier, ChatMessage,
-    ChatRequest, EvalRunner, EvolverEngine, InternalTaskGenerator, LlmClient, LlmConfig,
-    MetaPlanner, MlpTrainerConfig, Orchestrator, OrchestratorConfig, RuleInducer, SelfModelEngine,
-    SolveItem, SolveLoop, ValueHeadTrainerConfig, SUITE_V1,
+    ChatRequest, EmbeddingsIndex, EvalRunner, EvolverEngine, InternalTaskGenerator, LatentMemory,
+    LlmClient, LlmConfig, MetaPlanner, MlpTrainerConfig, Orchestrator, OrchestratorConfig,
+    RuleInducer, SelfModelEngine, SolveItem, SolveLoop, ValueHeadTrainerConfig, SUITE_V1,
 };
 use std::env;
 use std::fs;
@@ -83,6 +84,8 @@ COMMANDS:
                                  GET /v1/models and one round-trip /chat call.
                                  Reads OPENROUTER_API_KEY / SARE_LLM_* env vars.
     serve [--port N] [--db PATH] Run the HTTP API (default 127.0.0.1:8081)
+    semantic-refresh [DB]        Incrementally refresh semantic + latent memory snapshots
+    semantic-rebuild [DB]        Rebuild and persist semantic + latent memory snapshots
     parity FIXTURE [-v]          Run the parity harness against a JSON fixture;
                                  exit code 0 iff every case passes
     tasks prioritize             Manage task queue priorities
@@ -91,6 +94,9 @@ COMMANDS:
                                  [--db PATH]
     tasks reseed-high-value      Seed only concept/uncertainty/transfer tasks
                                  [--db PATH] [--promotions N] [--uncertainty N]
+    snapshots prune             Archive old learning_snapshots rows to JSONL
+                                 and keep only recent rows in SQLite
+                                 [--db PATH] [--keep N] [--vacuum]
     help                         Show this message
 ";
 
@@ -123,9 +129,12 @@ fn main() -> Result<()> {
         "induce" => cmd_induce(&args[1..]),
         "train-value-head" => cmd_train_value_head(&args[1..]),
         "llm-ping" => cmd_llm_ping(&args[1..]),
+        "semantic-refresh" => cmd_semantic_refresh(&args[1..]),
+        "semantic-rebuild" => cmd_semantic_rebuild(&args[1..]),
         "parity" => cmd_parity(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "tasks" => cmd_tasks(&args[1..]),
+        "snapshots" => cmd_snapshots(&args[1..]),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             Ok(())
@@ -336,6 +345,54 @@ fn cmd_tasks(args: &[String]) -> Result<()> {
     }
 }
 
+fn cmd_snapshots(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: sare snapshots prune [--db PATH] [--keep N] [--vacuum]");
+    }
+    match args[0].as_str() {
+        "prune" => {
+            let mut db_path = default_db_path();
+            let mut keep_default: i64 = 0;
+            let mut vacuum = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--db" => {
+                        db_path = args.get(i + 1).context("--db requires a path")?.into();
+                        i += 2;
+                    }
+                    "--keep" => {
+                        keep_default = args
+                            .get(i + 1)
+                            .context("--keep requires a value")?
+                            .parse()
+                            .context("--keep must be an integer")?;
+                        i += 2;
+                    }
+                    "--vacuum" => {
+                        vacuum = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown flag: {other}"),
+                }
+            }
+            let db = Db::open(&db_path)?;
+            let report =
+                LearningRepo::new(&db).archive_and_prune_snapshots(keep_default, vacuum)?;
+            println!("Archived snapshot history at {}", db_path.display());
+            if let Some(dir) = report.archive_dir.as_deref() {
+                println!("Archive dir: {dir}");
+            }
+            println!("Scopes touched: {}", report.scopes_touched);
+            println!("Rows archived: {}", report.archived_rows);
+            println!("Rows deleted: {}", report.deleted_rows);
+            println!("Vacuumed: {}", if report.vacuumed { "yes" } else { "no" });
+            Ok(())
+        }
+        other => bail!("unknown snapshots subcommand: {other}"),
+    }
+}
+
 fn cmd_parity(args: &[String]) -> Result<()> {
     let mut fixture: Option<PathBuf> = None;
     let mut verbose = false;
@@ -387,6 +444,69 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(serve(ServeConfig { addr, db_path }))
+}
+
+fn cmd_semantic_rebuild(args: &[String]) -> Result<()> {
+    let db_path = args
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_db_path);
+    let db = Db::open(&db_path)?;
+    let mut embeddings = EmbeddingsIndex::load(&db)?;
+    let rebuilt_docs = embeddings.rebuild_from_memory(&db, 5_000)?;
+    embeddings.save(&db)?;
+    let latent = LatentMemory::rebuild_from_memory(&db, 512)?;
+    LearningRepo::new(&db).save_snapshot("latent_memory", &serde_json::to_value(&latent)?)?;
+    println!(
+        "ok  db={}  semantic_docs={}  total_docs={}  index_size={}  backend={}  latent_prototypes={}",
+        db_path.display(),
+        rebuilt_docs,
+        embeddings.total_docs(),
+        embeddings.stats()["index_size"].as_u64().unwrap_or_default(),
+        embeddings.stats()["semantic_backend"].as_str().unwrap_or("unknown"),
+        latent.prototypes.len(),
+    );
+    Ok(())
+}
+
+fn cmd_semantic_refresh(args: &[String]) -> Result<()> {
+    let db_path = args
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_db_path);
+    let db = Db::open(&db_path)?;
+    let mut embeddings = EmbeddingsIndex::load(&db)?;
+    let changed_docs = embeddings.refresh_from_memory(&db, 5_000)?;
+    if embeddings.is_empty() || changed_docs > 0 || embeddings.total_docs() == 0 {
+        embeddings.save(&db)?;
+    }
+
+    let latent = if changed_docs > 0 {
+        let rebuilt = LatentMemory::rebuild_from_memory(&db, 512)?;
+        LearningRepo::new(&db).save_snapshot("latent_memory", &serde_json::to_value(&rebuilt)?)?;
+        rebuilt
+    } else {
+        let loaded = LatentMemory::load(&db)?;
+        if loaded.prototypes.is_empty() {
+            let rebuilt = LatentMemory::rebuild_from_memory(&db, 512)?;
+            LearningRepo::new(&db)
+                .save_snapshot("latent_memory", &serde_json::to_value(&rebuilt)?)?;
+            rebuilt
+        } else {
+            loaded
+        }
+    };
+
+    println!(
+        "ok  db={}  changed_docs={}  total_docs={}  index_size={}  backend={}  latent_prototypes={}",
+        db_path.display(),
+        changed_docs,
+        embeddings.total_docs(),
+        embeddings.stats()["index_size"].as_u64().unwrap_or_default(),
+        embeddings.stats()["semantic_backend"].as_str().unwrap_or("unknown"),
+        latent.prototypes.len(),
+    );
+    Ok(())
 }
 
 fn cmd_status() -> Result<()> {

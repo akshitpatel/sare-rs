@@ -1111,47 +1111,64 @@ fn extract_json_chunks(raw: &str) -> Vec<String> {
                 continue;
             }
             if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-                collect_json_strings(&value, &mut lines);
+                let mut path = Vec::new();
+                collect_json_strings(&value, &mut path, &mut lines);
             }
         }
         if !lines.is_empty() {
-            return lines;
+            return dedupe_learning_chunks(lines);
         }
     }
     serde_json::from_str::<Value>(raw)
         .map(|value| {
             let mut out = Vec::new();
-            collect_json_strings(&value, &mut out);
-            out
+            let mut path = Vec::new();
+            collect_json_strings(&value, &mut path, &mut out);
+            dedupe_learning_chunks(out)
         })
         .unwrap_or_else(|_| extract_plaintext_chunks(raw))
 }
 
-fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
+fn collect_json_strings(value: &Value, path: &mut Vec<String>, out: &mut Vec<String>) {
     match value {
         Value::String(text) => {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
+            if let Some(parent_key) = path.last() {
+                if is_content_json_key(parent_key) {
+                    push_semantic_text_chunks(out, text);
+                } else if looks_like_semantic_text(text) {
+                    push_semantic_text_chunks(out, text);
+                }
+            } else if looks_like_semantic_text(text) {
+                push_semantic_text_chunks(out, text);
             }
         }
-        Value::Number(number) => {
-            out.push(number.to_string());
-        }
-        Value::Bool(flag) => {
-            out.push(flag.to_string());
-        }
+        Value::Number(_) | Value::Bool(_) => {}
         Value::Array(items) => {
             for item in items {
-                collect_json_strings(item, out);
+                collect_json_strings(item, path, out);
             }
         }
         Value::Object(map) => {
+            for chunk in json_object_summary_chunks(map) {
+                push_semantic_text_chunks(out, &chunk);
+            }
             for (key, value) in map {
-                if let Some(chunk) = json_kv_chunk(key, value) {
-                    out.push(chunk);
+                let normalized_key = normalize_json_key(key);
+                if should_ignore_json_subtree(&normalized_key) {
+                    continue;
                 }
-                collect_json_strings(value, out);
+                match value {
+                    Value::String(_) | Value::Number(_) | Value::Bool(_) => {
+                        if let Some(chunk) = json_kv_chunk(&normalized_key, value) {
+                            push_semantic_text_chunks(out, &chunk);
+                        }
+                    }
+                    _ => {
+                        path.push(normalized_key);
+                        collect_json_strings(value, path, out);
+                        path.pop();
+                    }
+                }
             }
         }
         _ => {}
@@ -1253,7 +1270,7 @@ fn extract_plaintext_chunks(raw: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|chunk| chunk.len() >= 3)
         .map(clean_markdown_prefixes)
-        .filter(|chunk| !chunk.is_empty())
+        .filter(|chunk| !chunk.is_empty() && !is_noise_chunk(chunk))
         .collect()
 }
 
@@ -1266,13 +1283,26 @@ fn clean_markdown_prefixes(text: &str) -> String {
 }
 
 fn extract_fact_candidates(path: &Path, chunk: &str) -> Vec<Fact> {
+    if is_noise_chunk(chunk) {
+        return Vec::new();
+    }
     let lower = chunk.to_ascii_lowercase();
     let pairs = [(" is ", "is"), (" are ", "are"), (" means ", "means")];
     for (needle, predicate) in pairs {
         if let Some((lhs, _rhs)) = lower.split_once(needle) {
             let subject = chunk[..lhs.len()].trim();
             let value = chunk[(lhs.len() + needle.len())..].trim();
-            if subject.len() < 2 || value.len() < 2 {
+            if subject.len() < 2
+                || value.len() < 2
+                || subject.len() > 140
+                || value.len() > 220
+                || is_noise_chunk(subject)
+                || is_noise_chunk(value)
+                || is_meta_reasoning_fragment(subject)
+                || is_meta_reasoning_fragment(value)
+                || looks_like_locator(subject)
+                || looks_like_locator(value)
+            {
                 continue;
             }
             let mut fact = Fact::simple(infer_domain_from_text(chunk), subject, predicate);
@@ -1291,7 +1321,7 @@ fn extract_fact_candidates(path: &Path, chunk: &str) -> Vec<Fact> {
 
 fn extract_causal_candidates(path: &Path, chunk: &str) -> Vec<CausalLink> {
     let trimmed = chunk.trim();
-    if trimmed.len() < 8 {
+    if trimmed.len() < 8 || contains_worked_solution_scaffold(trimmed) {
         return Vec::new();
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -1301,7 +1331,16 @@ fn extract_causal_candidates(path: &Path, chunk: &str) -> Vec<CausalLink> {
     let mut push_link = |cause: &str, effect: &str, mechanism: &str, confidence: f64| {
         let cause = cause.trim().trim_matches(',').trim();
         let effect = effect.trim().trim_matches(',').trim();
-        if cause.len() < 3 || effect.len() < 3 || cause == effect {
+        if cause.len() < 3
+            || effect.len() < 3
+            || cause == effect
+            || cause.len() > 220
+            || effect.len() > 220
+            || is_noise_chunk(cause)
+            || is_noise_chunk(effect)
+            || is_meta_reasoning_fragment(cause)
+            || is_meta_reasoning_fragment(effect)
+        {
             return;
         }
         out.push(CausalLink {
@@ -1347,7 +1386,7 @@ fn extract_causal_candidates(path: &Path, chunk: &str) -> Vec<CausalLink> {
 
 fn extract_procedure_candidates(chunk: &str) -> Vec<ProcedureCandidate> {
     let trimmed = chunk.trim();
-    if trimmed.len() < 12 {
+    if trimmed.len() < 12 || contains_worked_solution_scaffold(trimmed) {
         return Vec::new();
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -1427,16 +1466,45 @@ fn parse_logic_candidate(text: &str) -> Option<TaskCandidate> {
 
 fn looks_like_math_expression(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.len() < 3 || trimmed.len() > 80 {
+    if trimmed.len() < 3 || trimmed.len() > 120 {
         return false;
     }
     if !trimmed
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || "+-*/^(). _".contains(ch))
+        .all(|ch| ch.is_ascii_alphanumeric() || "+-*/^(). _=".contains(ch))
     {
         return false;
     }
-    trimmed.chars().any(|ch| "+-*/^".contains(ch))
+    let has_operator = trimmed
+        .char_indices()
+        .any(|(idx, ch)| is_math_operator_char(trimmed, idx, ch));
+    if !has_operator {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut short_variable_tokens = 0usize;
+    for token in trimmed
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|token| !token.is_empty())
+    {
+        if token.chars().any(|ch| ch.is_ascii_digit()) {
+            has_digit = true;
+            continue;
+        }
+        if token.len() == 1 {
+            short_variable_tokens += 1;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "sqrt" | "abs" | "min" | "max" | "pi"
+        ) {
+            continue;
+        }
+        return false;
+    }
+    has_digit || short_variable_tokens >= 2
 }
 
 fn looks_like_logic_expression(text: &str) -> bool {
@@ -1635,6 +1703,31 @@ fn infer_domain_from_text(text: &str) -> String {
     }
 }
 
+fn is_math_operator_char(text: &str, idx: usize, ch: char) -> bool {
+    match ch {
+        '+' | '*' | '/' | '^' | '=' => true,
+        '-' => {
+            let bytes = text.as_bytes();
+            let prev = idx
+                .checked_sub(1)
+                .and_then(|pos| bytes.get(pos))
+                .copied()
+                .map(char::from);
+            let next = bytes.get(idx + 1).copied().map(char::from);
+            matches!(
+                (prev, next),
+                (Some(left), Some(right))
+                    if (left.is_ascii_whitespace() || left.is_ascii_digit() || left == ')')
+                        && (right.is_ascii_whitespace()
+                            || right.is_ascii_digit()
+                            || right.is_ascii_alphabetic()
+                            || right == '(')
+            )
+        }
+        _ => false,
+    }
+}
+
 fn split_procedure_steps(text: &str) -> Vec<String> {
     let mut normalized = format!(" {text} ");
     for marker in [
@@ -1691,19 +1784,440 @@ fn procedure_name(text: &str, steps: &[String]) -> String {
 }
 
 fn json_kv_chunk(key: &str, value: &Value) -> Option<String> {
+    if should_skip_json_scalar_key(key) {
+        return None;
+    }
     match value {
         Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                None
+            let compact = compact_semantic_field(text)?;
+            if is_content_json_key(key) {
+                Some(compact)
+            } else if is_semantic_json_key(key) {
+                Some(format!("{} means {}", key.replace('_', " "), compact))
             } else {
-                Some(format!("{} means {}", key.replace('_', " "), trimmed))
+                None
             }
         }
-        Value::Number(number) => Some(format!("{} means {}", key.replace('_', " "), number)),
-        Value::Bool(flag) => Some(format!("{} means {}", key.replace('_', " "), flag)),
+        Value::Number(number) => is_numeric_signal_key(key)
+            .then(|| format!("{} means {}", key.replace('_', " "), number)),
+        Value::Bool(flag) => {
+            is_boolean_signal_key(key).then(|| format!("{} means {}", key.replace('_', " "), flag))
+        }
         _ => None,
     }
+}
+
+fn json_object_summary_chunks(map: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(cause), Some(effect)) = (
+        json_string_field(map, &["cause", "trigger", "input"]),
+        json_string_field(map, &["effect", "outcome", "result"]),
+    ) {
+        if let Some(mechanism) = json_string_field(map, &["mechanism", "rationale", "because"]) {
+            out.push(format!("{cause} causes {effect} because {mechanism}"));
+        } else {
+            out.push(format!("{cause} causes {effect}"));
+        }
+    }
+    if let (Some(term), Some(definition)) = (
+        json_string_field(map, &["term", "concept", "name", "title"]),
+        json_string_field(
+            map,
+            &["definition", "description", "summary", "explanation"],
+        ),
+    ) {
+        out.push(format!("{term} means {definition}"));
+    }
+    if let (Some(question), Some(answer)) = (
+        json_string_field(map, &["question", "prompt"]),
+        json_string_field(map, &["answer", "response"]),
+    ) {
+        out.push(format!("{question} means {answer}"));
+    }
+    out
+}
+
+fn json_string_field(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let value = map.get(*key)?;
+        if let Value::String(text) = value {
+            if let Some(compact) = compact_semantic_field(text) {
+                return Some(compact);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_json_key(key: &str) -> String {
+    key.trim().to_ascii_lowercase().replace(['-', ' '], "_")
+}
+
+fn should_ignore_json_subtree(key: &str) -> bool {
+    matches!(
+        key,
+        "metadata"
+            | "seo"
+            | "frontmatter"
+            | "front_matter"
+            | "theme"
+            | "layout"
+            | "navigation"
+            | "nav"
+            | "menu"
+            | "footer"
+            | "header"
+            | "sidebar"
+            | "table_of_contents"
+            | "toc"
+            | "breadcrumbs"
+            | "assets"
+            | "styles"
+            | "style"
+            | "scripts"
+            | "script"
+            | "headers"
+            | "cookies"
+            | "analytics"
+            | "tracking"
+            | "social"
+    )
+}
+
+fn should_skip_json_scalar_key(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "uuid"
+            | "slug"
+            | "path"
+            | "file"
+            | "filename"
+            | "url"
+            | "uri"
+            | "href"
+            | "src"
+            | "image"
+            | "icon"
+            | "avatar"
+            | "generator"
+            | "template"
+            | "class"
+            | "css"
+            | "js"
+            | "etag"
+            | "sha"
+            | "hash"
+            | "checksum"
+            | "created_at"
+            | "updated_at"
+            | "published_at"
+            | "timestamp"
+    )
+}
+
+fn is_content_json_key(key: &str) -> bool {
+    matches!(
+        key,
+        "content"
+            | "body"
+            | "text"
+            | "problem"
+            | "problem_statement"
+            | "statement"
+            | "solution"
+            | "summary"
+            | "description"
+            | "details"
+            | "detail"
+            | "abstract"
+            | "excerpt"
+            | "notes"
+            | "note"
+            | "explanation"
+            | "passage"
+            | "mechanism"
+    )
+}
+
+fn is_semantic_json_key(key: &str) -> bool {
+    is_content_json_key(key)
+        || matches!(
+            key,
+            "title"
+                | "headline"
+                | "caption"
+                | "label"
+                | "term"
+                | "concept"
+                | "definition"
+                | "question"
+                | "answer"
+                | "final_answer"
+                | "prompt"
+                | "cause"
+                | "effect"
+                | "result"
+                | "outcome"
+                | "rationale"
+                | "invariant"
+                | "constraint"
+                | "rule"
+                | "claim"
+                | "conclusion"
+                | "observation"
+                | "evidence"
+        )
+}
+
+fn is_numeric_signal_key(key: &str) -> bool {
+    matches!(
+        key,
+        "score"
+            | "confidence"
+            | "probability"
+            | "priority"
+            | "difficulty"
+            | "weight"
+            | "expected"
+            | "result"
+    )
+}
+
+fn is_boolean_signal_key(key: &str) -> bool {
+    matches!(
+        key,
+        "verified" | "supported" | "resolved" | "active" | "enabled"
+    )
+}
+
+fn push_semantic_text_chunks(out: &mut Vec<String>, text: &str) {
+    let normalized = normalize_semantic_text(text);
+    if normalized.is_empty() {
+        return;
+    }
+    if normalized.len() > 240 {
+        for chunk in extract_plaintext_chunks(&normalized) {
+            if let Some(compact) = compact_semantic_field(&chunk) {
+                out.push(compact);
+            }
+        }
+    } else if let Some(compact) = compact_semantic_field(&normalized) {
+        out.push(compact);
+    }
+}
+
+fn normalize_semantic_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string()
+}
+
+fn dedupe_learning_chunks(chunks: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    chunks
+        .into_iter()
+        .map(|chunk| normalize_semantic_text(&chunk))
+        .filter(|chunk| !chunk.is_empty() && !is_noise_chunk(chunk))
+        .filter(|chunk| seen.insert(chunk.clone()))
+        .collect()
+}
+
+fn looks_like_semantic_text(text: &str) -> bool {
+    let Some(normalized) = compact_semantic_field(text) else {
+        return false;
+    };
+    normalized.contains(' ')
+        || normalized.contains(" is ")
+        || normalized.contains(" are ")
+        || normalized.contains(" means ")
+        || normalized.contains(" causes ")
+        || normalized.contains(" because ")
+}
+
+fn looks_like_locator(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("www.")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || (trimmed.contains('/')
+            && !trimmed.contains(' ')
+            && trimmed
+                .chars()
+                .any(|ch| ch == '.' || ch == '_' || ch == '-'))
+}
+
+fn is_noise_chunk(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if looks_like_math_expression(trimmed) || looks_like_logic_expression(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if looks_like_locator(trimmed) {
+        return true;
+    }
+    if contains_worked_solution_scaffold(trimmed) || is_meta_reasoning_fragment(trimmed) {
+        return true;
+    }
+    if [
+        "powered by",
+        "all rights reserved",
+        "copyright",
+        "toggle navigation",
+        "skip to content",
+        "just a moment",
+        "enable javascript",
+        "cookies to continue",
+        "table of contents",
+        "read more",
+        "sign in",
+        "log in",
+        "menu",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "home" | "about" | "tags" | "archives" | "next" | "previous"
+    ) {
+        return true;
+    }
+    let alpha_count = trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_alphabetic())
+        .count();
+    if alpha_count == 0 && !trimmed.chars().any(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    if trimmed.len() <= 4 && alpha_count <= 2 {
+        return true;
+    }
+    false
+}
+
+fn compact_semantic_field(text: &str) -> Option<String> {
+    let normalized = normalize_semantic_text(text);
+    if normalized.is_empty()
+        || looks_like_locator(&normalized)
+        || contains_worked_solution_scaffold(&normalized)
+    {
+        return None;
+    }
+    if normalized.len() <= 220 && !is_noise_chunk_without_scaffold(&normalized) {
+        return Some(normalized);
+    }
+    for sentence in normalized
+        .split_terminator(['.', '!', '?'])
+        .map(str::trim)
+        .filter(|sentence| sentence.len() >= 16)
+    {
+        if sentence.len() <= 220
+            && !is_noise_chunk_without_scaffold(sentence)
+            && !contains_worked_solution_scaffold(sentence)
+            && !is_meta_reasoning_fragment(sentence)
+        {
+            return Some(sentence.to_string());
+        }
+    }
+    None
+}
+
+fn contains_worked_solution_scaffold(text: &str) -> bool {
+    let lower = normalize_semantic_text(text).to_ascii_lowercase();
+    if lower.starts_with("solution means ") || lower.starts_with("problem means ") {
+        return true;
+    }
+    [
+        "problem statement",
+        "solution strategy",
+        "step-by-step solution",
+        "step by step solution",
+        "final answer",
+        "key variables and constraints",
+        "rewrite the problem in clear terms",
+        "highlight key variables and constraints",
+        "show each mathematical step",
+        "include intermediate calculations",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_meta_reasoning_fragment(text: &str) -> bool {
+    let lower = normalize_semantic_text(text).to_ascii_lowercase();
+    [
+        "we will ",
+        "we need to ",
+        "we observe ",
+        "consider the expansion",
+        "relevant formulas",
+        "verify that ",
+        "to verify the answer",
+        "the problem asks us to",
+    ]
+    .iter()
+    .any(|needle| lower.starts_with(needle) || lower.contains(needle))
+}
+
+fn is_noise_chunk_without_scaffold(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if looks_like_math_expression(trimmed) || looks_like_logic_expression(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if looks_like_locator(trimmed) {
+        return true;
+    }
+    if [
+        "powered by",
+        "all rights reserved",
+        "copyright",
+        "toggle navigation",
+        "skip to content",
+        "just a moment",
+        "enable javascript",
+        "cookies to continue",
+        "table of contents",
+        "read more",
+        "sign in",
+        "log in",
+        "menu",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "home" | "about" | "tags" | "archives" | "next" | "previous"
+    ) {
+        return true;
+    }
+    let alpha_count = trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_alphabetic())
+        .count();
+    if alpha_count == 0 && !trimmed.chars().any(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    if trimmed.len() <= 4 && alpha_count <= 2 {
+        return true;
+    }
+    false
 }
 
 fn code_signature_chunk(line: &str) -> Option<String> {
@@ -1888,5 +2402,87 @@ mod tests {
                 .unwrap_or_default(),
             2
         );
+    }
+
+    #[test]
+    fn json_chunks_skip_metadata_and_keep_semantic_content() {
+        let raw = r#"{
+            "title": "Universal Scalability Law",
+            "url": "https://example.com/usl",
+            "generator": "Hydejack v9.1.6",
+            "nav": ["Home", "Tags", "Archives"],
+            "content": "Increasing concurrency improves throughput only until coordination cost dominates. At high concurrency, contention and crosstalk reduce throughput."
+        }"#;
+
+        let chunks = extract_json_chunks(raw);
+
+        assert!(chunks
+            .iter()
+            .any(|chunk| chunk.contains("coordination cost dominates")));
+        assert!(!chunks.iter().any(|chunk| chunk.contains("Hydejack")));
+        assert!(!chunks.iter().any(|chunk| chunk.contains("https://")));
+        assert!(!chunks
+            .iter()
+            .any(|chunk| chunk == "Home" || chunk == "Tags" || chunk == "Archives"));
+    }
+
+    #[test]
+    fn json_chunks_promote_structured_causal_records() {
+        let raw = r#"{
+            "cause": "Increasing concurrency",
+            "effect": "throughput drops at high load",
+            "mechanism": "coordination cost grows quadratically"
+        }"#;
+
+        let chunks = extract_json_chunks(raw);
+
+        assert!(chunks.iter().any(|chunk| {
+            chunk.contains("Increasing concurrency causes throughput drops at high load because coordination cost grows quadratically")
+        }));
+    }
+
+    #[test]
+    fn math_detection_rejects_hyphenated_prose() {
+        assert!(!looks_like_math_expression("well-known coordination cost"));
+        assert_eq!(
+            infer_domain_from_text("Powered by Hydejack theme"),
+            "knowledge"
+        );
+        assert!(looks_like_math_expression("2 + 2"));
+    }
+
+    #[test]
+    fn json_chunks_keep_problem_and_solution_fields() {
+        let raw = r#"{
+            "problem": "Solve 2 + 2 = 4.",
+            "solution": "First combine constants. The result is 4.",
+            "metrics": {"length": 42, "has_latex": false}
+        }"#;
+
+        let chunks = extract_json_chunks(raw);
+
+        assert!(chunks.iter().any(|chunk| chunk.contains("Solve 2 + 2 = 4")));
+        assert!(chunks
+            .iter()
+            .any(|chunk| chunk.contains("First combine constants")));
+        assert!(!chunks.iter().any(|chunk| chunk.contains("length means 42")));
+    }
+
+    #[test]
+    fn json_chunks_drop_worked_solution_scaffolding() {
+        let raw = "{\n\
+            \"solution\": \"### 1. Problem Statement Solve x. Solution Strategy: We will solve for y and then convert back to x. Final Answer: 4\",\n\
+            \"problem\": \"A retry policy must distinguish transient failures from deterministic validation failures.\"\n\
+        }";
+
+        let chunks = extract_json_chunks(raw);
+
+        assert!(chunks
+            .iter()
+            .any(|chunk| chunk.contains("retry policy must distinguish transient failures")));
+        assert!(!chunks
+            .iter()
+            .any(|chunk| chunk.contains("Solution Strategy")));
+        assert!(!chunks.iter().any(|chunk| chunk.contains("Final Answer")));
     }
 }

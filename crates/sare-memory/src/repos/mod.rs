@@ -4,6 +4,7 @@
 //! Keep one repository per logical entity, not per table — e.g.
 //! `WorldModelRepo` spans `facts + causal_links + schemas + beliefs`.
 
+pub mod abstractions;
 pub mod autobiographical;
 pub mod concept_formation;
 pub mod corpus_progress;
@@ -13,6 +14,7 @@ pub mod learned_transforms;
 pub mod learning;
 pub mod world_model;
 
+pub use abstractions::*;
 pub use autobiographical::*;
 pub use concept_formation::*;
 pub use corpus_progress::*;

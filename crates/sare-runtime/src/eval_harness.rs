@@ -25,8 +25,14 @@ use std::time::Instant;
 use sare_core::energy::EnergyEvaluator;
 use sare_core::induction::InducedTransform;
 use sare_core::{default_registry, parse, BeamSearch, SearchConfig, TransformRegistry};
-use sare_memory::{ArtifactRecord, CausalLink, Db, Fact, LearningRepo, WorldModelRepo};
+use sare_memory::{
+    AbstractionKind, AbstractionOrigin, AbstractionRecord, AbstractionRepo, AbstractionStatus,
+    ArtifactRecord, CausalLink, Db, Fact, LearningRepo, WorldModelRepo,
+};
 
+use crate::generalization::{
+    GeneralizationEngine, PredictionLedgerEntry, TransferDistance, TransferOpportunity,
+};
 use crate::reflection::ReflectionEngine;
 use crate::solver::{SolveItem, SolveLoop};
 use crate::{LatentMemory, LatentPrototype};
@@ -102,6 +108,70 @@ pub struct GroundedEvalReport {
 pub struct GroundedEvalRunner {
     solve_loop: SolveLoop,
 }
+
+#[derive(Debug, Clone)]
+pub struct TransferEvalProblem {
+    pub abstraction_id: &'static str,
+    pub kind: AbstractionKind,
+    pub canonical_form: &'static str,
+    pub description: &'static str,
+    pub source_domain: &'static str,
+    pub target_domain: &'static str,
+    pub target_representation_family: &'static str,
+    pub structural_role: Option<&'static str>,
+    pub expression: &'static str,
+    pub expected_solved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferEvalItem {
+    pub abstraction_id: String,
+    pub transfer_opportunity_id: String,
+    pub domain: String,
+    pub expression: String,
+    pub solved: bool,
+    pub algorithm_used: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferEvalReport {
+    pub suite: String,
+    pub total: usize,
+    pub solved: usize,
+    pub per_item: Vec<TransferEvalItem>,
+}
+
+pub struct TransferEvalRunner {
+    solve_loop: SolveLoop,
+}
+
+#[derive(Debug, Clone)]
+pub struct AbstractionEvalProblem {
+    pub abstraction_id: &'static str,
+    pub status: AbstractionStatus,
+    pub solved_replays: usize,
+    pub failed_replays: usize,
+    pub expected_status: AbstractionStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbstractionEvalItem {
+    pub abstraction_id: String,
+    pub status_before: AbstractionStatus,
+    pub status_after: AbstractionStatus,
+    pub solved_replays: usize,
+    pub failed_replays: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbstractionEvalReport {
+    pub suite: String,
+    pub total: usize,
+    pub solved: usize,
+    pub per_item: Vec<AbstractionEvalItem>,
+}
+
+pub struct AbstractionEvalRunner;
 
 /// The canonical SARE held-out suite, v1.
 ///
@@ -285,6 +355,50 @@ pub const GROUNDED_SUITE_V1: &[GroundedEvalProblem] = &[
     },
 ];
 
+pub const TRANSFER_SUITE_V1: &[TransferEvalProblem] = &[
+    TransferEvalProblem {
+        abstraction_id: "abstraction::transfer_eval::identity",
+        kind: AbstractionKind::RewriteRule,
+        canonical_form: "x + 0 => x",
+        description: "identity transfer",
+        source_domain: "algebra",
+        target_domain: "word_problems",
+        target_representation_family: "textual",
+        structural_role: Some("identity"),
+        expression: "(x + 0) + 0",
+        expected_solved: true,
+    },
+    TransferEvalProblem {
+        abstraction_id: "abstraction::transfer_eval::logic",
+        kind: AbstractionKind::ConceptSchema,
+        canonical_form: "(Q or Q) and true => Q",
+        description: "logic simplification transfer",
+        source_domain: "logic",
+        target_domain: "reasoning",
+        target_representation_family: "symbolic",
+        structural_role: Some("identity"),
+        expression: "(Q or Q) and true",
+        expected_solved: true,
+    },
+];
+
+pub const ABSTRACTION_SUITE_V1: &[AbstractionEvalProblem] = &[
+    AbstractionEvalProblem {
+        abstraction_id: "abstraction::abstraction_eval::active",
+        status: AbstractionStatus::TransferVerified,
+        solved_replays: 1,
+        failed_replays: 0,
+        expected_status: AbstractionStatus::Active,
+    },
+    AbstractionEvalProblem {
+        abstraction_id: "abstraction::abstraction_eval::decay",
+        status: AbstractionStatus::Active,
+        solved_replays: 0,
+        failed_replays: 3,
+        expected_status: AbstractionStatus::Decayed,
+    },
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalItem {
     pub domain: String,
@@ -348,6 +462,14 @@ impl Default for EvalRunner {
 }
 
 impl Default for GroundedEvalRunner {
+    fn default() -> Self {
+        Self {
+            solve_loop: SolveLoop::new(),
+        }
+    }
+}
+
+impl Default for TransferEvalRunner {
     fn default() -> Self {
         Self {
             solve_loop: SolveLoop::new(),
@@ -551,6 +673,180 @@ impl GroundedEvalRunner {
     }
 }
 
+impl TransferEvalRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn run(&mut self, suite: &[TransferEvalProblem]) -> Result<TransferEvalReport> {
+        let mut per_item = Vec::with_capacity(suite.len());
+        let mut solved = 0usize;
+
+        for problem in suite {
+            let db = Db::open_in_memory()?;
+            seed_transfer_eval_problem(&db, problem)?;
+            let transfer_opportunity_id = format!("transfer-eval::{}", problem.abstraction_id);
+            let report = self.solve_loop.run_batch(
+                &db,
+                &[SolveItem::new(problem.expression)
+                    .with_domain(problem.target_domain)
+                    .with_source_kind("transfer_probe")
+                    .with_artifact_key(format!(
+                        "abstraction_transfer::{}::{}::mid",
+                        problem.abstraction_id, problem.target_domain
+                    ))
+                    .heldout(true)
+                    .with_suite_name(format!(
+                        "abstraction_transfer::{}::{}",
+                        problem.source_domain, problem.target_domain
+                    ))
+                    .with_task_context(serde_json::json!({
+                        "generator_kind": "abstraction_transfer",
+                        "mutation_family": "abstraction_transfer",
+                        "abstraction_id": problem.abstraction_id,
+                        "transfer_opportunity_id": transfer_opportunity_id,
+                        "source_domain": problem.source_domain,
+                        "target_domain": problem.target_domain,
+                        "target_representation_family": problem.target_representation_family,
+                        "source_representation": "symbolic",
+                    }))],
+            )?;
+            let item = report
+                .per_item
+                .into_iter()
+                .next()
+                .expect("transfer eval item");
+            let _ = GeneralizationEngine::new(&db).consume_transfer_result(
+                item.abstraction_id.as_deref(),
+                item.transfer_opportunity_id.as_deref(),
+                item.solved,
+                true,
+            );
+            if item.solved {
+                solved += 1;
+            }
+            per_item.push(TransferEvalItem {
+                abstraction_id: item
+                    .abstraction_id
+                    .unwrap_or_else(|| problem.abstraction_id.into()),
+                transfer_opportunity_id: item
+                    .transfer_opportunity_id
+                    .unwrap_or_else(|| format!("transfer-eval::{}", problem.abstraction_id)),
+                domain: item.domain,
+                expression: item.expression,
+                solved: item.solved,
+                algorithm_used: item.algorithm_used,
+            });
+        }
+
+        Ok(TransferEvalReport {
+            suite: "transfer_suite_v1".into(),
+            total: suite.len(),
+            solved,
+            per_item,
+        })
+    }
+}
+
+impl AbstractionEvalRunner {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn run(&self, suite: &[AbstractionEvalProblem]) -> Result<AbstractionEvalReport> {
+        let mut per_item = Vec::with_capacity(suite.len());
+        let mut solved = 0usize;
+
+        for problem in suite {
+            let db = Db::open_in_memory()?;
+            let engine = GeneralizationEngine::new(&db);
+            let mut record = sample_eval_abstraction(
+                problem.abstraction_id,
+                problem.status.clone(),
+                "technology",
+                AbstractionKind::ConceptSchema,
+                "mechanism frame",
+            );
+            if matches!(
+                problem.status,
+                AbstractionStatus::TransferVerified | AbstractionStatus::Active
+            ) {
+                record.transfer_pass_rate = 1.0;
+            }
+            engine.upsert_abstraction(&record)?;
+            for idx in 0..problem.solved_replays {
+                engine.record_prediction(&PredictionLedgerEntry {
+                    id: format!("prediction::{}::success::{idx}", problem.abstraction_id),
+                    domain: "technology".into(),
+                    source_kind: "retention_review".into(),
+                    expression: "retention success".into(),
+                    predicted_answer: None,
+                    predicted_transform: Some("semantic_grounding".into()),
+                    predicted_mechanism: None,
+                    expected_evidence: vec!["mechanism".into()],
+                    actual_answer: Some("success".into()),
+                    actual_transform: Some("semantic_grounding".into()),
+                    actual_mechanism: Some("mechanism".into()),
+                    observed_evidence: vec!["mechanism".into()],
+                    solved: true,
+                    surprise: 0.1,
+                    abstraction_id: Some(problem.abstraction_id.into()),
+                    transfer_opportunity_id: None,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                })?;
+            }
+            let mut updated = engine.abstraction(problem.abstraction_id)?.unwrap();
+            if problem.solved_replays > 0 {
+                updated.reuse_count = problem.solved_replays as u64;
+            }
+            if problem.failed_replays > 0 {
+                updated.failure_count = problem.failed_replays as u64;
+            }
+            engine.upsert_abstraction(&updated)?;
+            for idx in 0..problem.failed_replays {
+                engine.record_prediction(&PredictionLedgerEntry {
+                    id: format!("prediction::{}::failure::{idx}", problem.abstraction_id),
+                    domain: "technology".into(),
+                    source_kind: "retention_review".into(),
+                    expression: "retention failure".into(),
+                    predicted_answer: None,
+                    predicted_transform: Some("semantic_grounding".into()),
+                    predicted_mechanism: None,
+                    expected_evidence: vec!["mechanism".into()],
+                    actual_answer: None,
+                    actual_transform: Some("semantic_grounding".into()),
+                    actual_mechanism: Some("failure".into()),
+                    observed_evidence: vec!["failure".into()],
+                    solved: false,
+                    surprise: 1.0,
+                    abstraction_id: Some(problem.abstraction_id.into()),
+                    transfer_opportunity_id: None,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                })?;
+            }
+            let _ = engine.retention_tick(32)?;
+            let after = engine.abstraction(problem.abstraction_id)?.unwrap();
+            if after.status == problem.expected_status {
+                solved += 1;
+            }
+            per_item.push(AbstractionEvalItem {
+                abstraction_id: problem.abstraction_id.into(),
+                status_before: problem.status.clone(),
+                status_after: after.status,
+                solved_replays: problem.solved_replays,
+                failed_replays: problem.failed_replays,
+            });
+        }
+
+        Ok(AbstractionEvalReport {
+            suite: "abstraction_suite_v1".into(),
+            total: suite.len(),
+            solved,
+            per_item,
+        })
+    }
+}
+
 fn seed_grounded_eval_problem(db: &Db, problem: &GroundedEvalProblem) -> Result<()> {
     let learning_repo = LearningRepo::new(db);
     for artifact in problem.artifacts {
@@ -615,6 +911,70 @@ fn seed_grounded_eval_problem(db: &Db, problem: &GroundedEvalProblem) -> Result<
     }
 
     Ok(())
+}
+
+fn seed_transfer_eval_problem(db: &Db, problem: &TransferEvalProblem) -> Result<()> {
+    let repo = AbstractionRepo::new(db);
+    repo.upsert(&sample_eval_abstraction(
+        problem.abstraction_id,
+        AbstractionStatus::EvalVerified,
+        problem.source_domain,
+        problem.kind.clone(),
+        problem.canonical_form,
+    ))?;
+    repo.upsert_transfer(&TransferOpportunity {
+        id: format!("transfer-eval::{}", problem.abstraction_id),
+        abstraction_id: problem.abstraction_id.to_string(),
+        source_domain: problem.source_domain.to_string(),
+        target_domain: problem.target_domain.to_string(),
+        target_representation_family: problem.target_representation_family.to_string(),
+        mapping: serde_json::json!({
+            "structural_role": problem.structural_role,
+        }),
+        expected_invariants: vec!["value_preserved".into()],
+        distance: TransferDistance::Mid,
+        confidence: 0.8,
+        status: "pending".into(),
+        generated_from: "eval".into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        last_attempt_at: None,
+    })?;
+    Ok(())
+}
+
+fn sample_eval_abstraction(
+    abstraction_id: &str,
+    status: AbstractionStatus,
+    domain: &str,
+    kind: AbstractionKind,
+    canonical_form: &str,
+) -> AbstractionRecord {
+    AbstractionRecord {
+        id: abstraction_id.to_string(),
+        kind,
+        status,
+        origin: AbstractionOrigin::RuleInduction,
+        canonical_form: canonical_form.to_string(),
+        description: canonical_form.to_string(),
+        domain: domain.to_string(),
+        source_domains: vec![domain.to_string()],
+        representation_family: "symbolic".into(),
+        structural_role: Some("identity".into()),
+        prerequisites: vec![],
+        invariants: vec!["value_preserved".into()],
+        support_count: 2,
+        eval_pass_rate: 1.0,
+        transfer_pass_rate: 0.0,
+        retention_pass_rate: 0.0,
+        confidence: 0.8,
+        novelty: 0.2,
+        reuse_count: 0,
+        failure_count: 0,
+        last_verified_at: Some(chrono::Utc::now().to_rfc3339()),
+        last_transfer_at: None,
+        last_used_at: None,
+        payload: serde_json::json!({"canonical_form": canonical_form}),
+    }
 }
 
 fn read_git_sha() -> Option<String> {
@@ -760,5 +1120,31 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0, "grounded eval must not persist episode rows");
+    }
+
+    #[test]
+    fn transfer_suite_v1_solves_seeded_cases() {
+        let report = TransferEvalRunner::new().run(TRANSFER_SUITE_V1).unwrap();
+        assert_eq!(report.total, TRANSFER_SUITE_V1.len());
+        assert_eq!(
+            report.solved,
+            TRANSFER_SUITE_V1.len(),
+            "{:#?}",
+            report.per_item
+        );
+    }
+
+    #[test]
+    fn abstraction_suite_v1_updates_lifecycle() {
+        let report = AbstractionEvalRunner::new()
+            .run(ABSTRACTION_SUITE_V1)
+            .unwrap();
+        assert_eq!(report.total, ABSTRACTION_SUITE_V1.len());
+        assert_eq!(
+            report.solved,
+            ABSTRACTION_SUITE_V1.len(),
+            "{:#?}",
+            report.per_item
+        );
     }
 }

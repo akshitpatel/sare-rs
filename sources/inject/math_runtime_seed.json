@@ -1,0 +1,32 @@
+[
+  {
+    "domain": "mathematics",
+    "problem": "3*x + 7 = 22",
+    "solution": "Subtract 7 from both sides to get 3*x = 15, then divide by 3 to get x = 5."
+  },
+  {
+    "domain": "mathematics",
+    "problem": "2*(x - 4) = 10",
+    "solution": "Divide both sides by 2 to get x - 4 = 5, then add 4 to get x = 9."
+  },
+  {
+    "domain": "mathematics",
+    "problem": "x^2 - 5*x + 6 = 0",
+    "solution": "Factor the quadratic as (x - 2)(x - 3) = 0, so the solutions are x = 2 and x = 3."
+  },
+  {
+    "domain": "word_problems",
+    "problem": "A tank starts with 120 liters of water, loses 15 liters, and then gains 9 liters. What is the final volume?",
+    "solution": "Start at 120, subtract 15 to get 105, then add 9 to get 114 liters."
+  },
+  {
+    "domain": "word_problems",
+    "problem": "A cyclist rides 18 km in 1.5 hours and then increases speed by 4 km/h for the next hour. What total distance does the cyclist travel?",
+    "solution": "The initial speed is 18 / 1.5 = 12 km/h. The next hour is at 16 km/h, so the total distance is 18 + 16 = 34 km."
+  },
+  {
+    "domain": "word_problems",
+    "problem": "A batch job handles 240 records in 6 minutes. At the same rate, how many records can it handle in 15 minutes?",
+    "solution": "The rate is 240 / 6 = 40 records per minute. In 15 minutes it handles 40 * 15 = 600 records."
+  }
+]

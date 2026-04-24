@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -698,6 +699,35 @@ impl<'a> WorldModelRepo<'a> {
         Ok(promoted)
     }
 
+    pub fn actionable_gap_reports(&self, limit: usize) -> Result<Vec<CausalGapReport>> {
+        let mut reports = self
+            .tracked_domains()?
+            .into_iter()
+            .map(|domain| self.causal_gap_report(&domain))
+            .collect::<Result<Vec<_>>>()?;
+        reports.retain(|report| {
+            report.weak_causal_links > 0
+                || report.bootstrap_hypothesis_count > 0
+                || report.unsupported_facts > 0
+        });
+        reports.sort_by(|a, b| {
+            b.gap_score
+                .partial_cmp(&a.gap_score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| b.weak_causal_links.cmp(&a.weak_causal_links))
+                .then_with(|| {
+                    b.bootstrap_hypothesis_count
+                        .cmp(&a.bootstrap_hypothesis_count)
+                })
+                .then_with(|| b.unsupported_facts.cmp(&a.unsupported_facts))
+                .then_with(|| a.domain.cmp(&b.domain))
+        });
+        if reports.len() > limit {
+            reports.truncate(limit);
+        }
+        Ok(reports)
+    }
+
     pub fn belief_count(&self) -> Result<i64> {
         Ok(self
             .db
@@ -1096,5 +1126,46 @@ mod tests {
 
         assert_eq!(repo.promote_schema_from_cluster("technology").unwrap(), 1);
         assert_eq!(repo.schema_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn actionable_gap_reports_prioritize_unresolved_domains() {
+        let mut db = Db::open_in_memory().unwrap();
+        WorldModelRepo::upsert_facts(&mut db, &[Fact::simple("chemistry", "reaction", "rate")])
+            .unwrap();
+        let repo = WorldModelRepo::new(&db);
+        repo.upsert_causal(&CausalLink {
+            domain: "technology".into(),
+            cause: "queue_depth".into(),
+            effect: "coordination_cost".into(),
+            mechanism: "contention".into(),
+            confidence: 0.6,
+            evidence_count: 1,
+            last_observed: Some(Utc::now()),
+        })
+        .unwrap();
+        repo.upsert_causal(&CausalLink {
+            domain: "physics".into(),
+            cause: "force".into(),
+            effect: "acceleration".into(),
+            mechanism: "newton".into(),
+            confidence: 0.92,
+            evidence_count: 4,
+            last_observed: Some(Utc::now()),
+        })
+        .unwrap();
+
+        let reports = repo.actionable_gap_reports(8).unwrap();
+        let domains = reports
+            .iter()
+            .map(|report| report.domain.as_str())
+            .collect::<Vec<_>>();
+        assert!(domains.contains(&"chemistry"));
+        assert!(domains.contains(&"technology"));
+        assert!(!domains.contains(&"physics"));
+        assert_eq!(
+            reports.first().map(|report| report.domain.as_str()),
+            Some("chemistry")
+        );
     }
 }

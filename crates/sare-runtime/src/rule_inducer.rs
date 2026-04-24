@@ -22,6 +22,10 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::eval_harness::{EvalRunner, SUITE_V1};
+use crate::generalization::{
+    AbstractionEvidence, AbstractionKind, AbstractionOrigin, AbstractionStatus,
+    GeneralizationEngine, ProposedAbstraction,
+};
 
 /// Configuration knobs. Defaults are tuned for the existing eval suite
 /// (~12 base + 6 stretch problems).
@@ -188,6 +192,7 @@ impl RuleInducer {
         // --- 4. Eval-gate each candidate IN ISOLATION, persist + promote
         //        only those that don't regress the baseline.
         let repo = LearnedTransformRepo::new(db);
+        let generalization = GeneralizationEngine::new(db);
         for cand in candidates {
             let cand_id = cand.id().to_string();
             let lhs_json = serde_json::to_string(cand.lhs()).context("serialise lhs")?;
@@ -203,8 +208,8 @@ impl RuleInducer {
             let new_row = NewLearnedTransform {
                 transform_id: cand_id.clone(),
                 family: cand.family().to_string(),
-                lhs_json,
-                rhs_json,
+                lhs_json: lhs_json.clone(),
+                rhs_json: rhs_json.clone(),
                 arity,
                 estimated_delta: 1.0,
                 status: "candidate".into(),
@@ -213,6 +218,44 @@ impl RuleInducer {
             };
             repo.insert(&new_row)?;
             report.candidates_persisted += 1;
+
+            let evidence = provenance
+                .iter()
+                .map(|episode_uuid| AbstractionEvidence {
+                    abstraction_id: String::new(),
+                    evidence_kind: "episode".into(),
+                    domain: domain_from_family(cand.family()),
+                    episode_uuid: Some(episode_uuid.clone()),
+                    task_key: None,
+                    artifact_key: None,
+                    support_weight: 1.0,
+                    metadata: json!({
+                        "transform_id": cand_id,
+                        "family": cand.family(),
+                    }),
+                })
+                .collect::<Vec<_>>();
+            let proposed = ProposedAbstraction {
+                kind: AbstractionKind::RewriteRule,
+                origin: AbstractionOrigin::RuleInduction,
+                canonical_form: format!("{lhs_json} => {rhs_json}"),
+                description: format!("induced rewrite {}", cand_id),
+                domain: domain_from_family(cand.family()),
+                representation_family: "symbolic".into(),
+                structural_role: crate::analogy::classify_role(&cand_id).map(str::to_string),
+                prerequisites: Vec::new(),
+                invariants: vec!["symbolic_equivalence".into()],
+                evidence,
+                payload: json!({
+                    "transform_id": cand_id,
+                    "family": cand.family(),
+                    "lhs_json": lhs_json,
+                    "rhs_json": rhs_json,
+                    "arity": arity,
+                    "provenance": provenance,
+                }),
+            };
+            let mut abstraction = generalization.upsert_candidate(&proposed)?;
 
             // A/B against the same suite, this time with the candidate
             // appended. Promotion threshold: solved must be >=
@@ -231,11 +274,25 @@ impl RuleInducer {
             };
             if solved_ok && expansions_ok {
                 repo.promote(&cand_id, baseline.solved as i64, after.solved as i64)?;
+                if matches!(
+                    abstraction.status,
+                    AbstractionStatus::Candidate | AbstractionStatus::Rejected
+                ) {
+                    abstraction.status = AbstractionStatus::EvalVerified;
+                }
+                abstraction.eval_pass_rate = 1.0;
+                abstraction.last_verified_at = Some(chrono::Utc::now().to_rfc3339());
+                generalization.upsert_abstraction(&abstraction)?;
                 report.candidates_promoted += 1;
                 report.eval_after_promotion_solved =
                     report.eval_after_promotion_solved.max(after.solved);
                 report.promoted_ids.push(cand_id);
             } else {
+                if abstraction.status == AbstractionStatus::Candidate {
+                    abstraction.status = AbstractionStatus::Rejected;
+                    abstraction.failure_count += 1;
+                    generalization.upsert_abstraction(&abstraction)?;
+                }
                 report.candidates_rejected_eval_regression += 1;
                 tracing::debug!(
                     candidate = %cand_id,
@@ -351,6 +408,13 @@ impl RuleInducer {
         }
         Ok(false)
     }
+}
+
+fn domain_from_family(family: &str) -> String {
+    family
+        .strip_prefix("induced_")
+        .unwrap_or(family)
+        .to_string()
 }
 
 fn parse_root(expr: &str) -> Result<(Graph, NodeId)> {
@@ -504,7 +568,7 @@ fn canonical_subtree(graph: &Graph, root: NodeId) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use sare_memory::Episode;
+    use sare_memory::{AbstractionRepo, Episode};
     use uuid::Uuid;
 
     fn ep(domain: &str, problem: &str, transforms: &[&str]) -> Episode {
@@ -603,6 +667,16 @@ mod tests {
         let repo = LearnedTransformRepo::new(&db);
         let total_rows = repo.list_candidates().unwrap().len() + repo.list_active().unwrap().len();
         assert_eq!(total_rows, 1);
+
+        let abstraction_rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM abstractions WHERE kind = 'RewriteRule' AND domain = 'algebra'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(abstraction_rows, 1);
     }
 
     #[test]
@@ -643,5 +717,11 @@ mod tests {
         assert_eq!(active.len(), 1, "{active:#?}");
         assert_eq!(active[0].family, "induced_algebra");
         assert!(active[0].arity >= 1);
+
+        let verified = AbstractionRepo::new(&db)
+            .by_status(sare_memory::AbstractionStatus::EvalVerified, 10)
+            .unwrap();
+        assert!(!verified.is_empty(), "expected eval-verified abstraction");
+        assert_eq!(verified[0].kind, sare_memory::AbstractionKind::RewriteRule);
     }
 }

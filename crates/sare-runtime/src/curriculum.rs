@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use sare_memory::{Db, LearningRepo, LearningTask, SourceTaskCount};
+use sare_memory::{Db, EpisodesRepo, LearningRepo, LearningTask, SourceTaskCount};
 
 use crate::acquisition::AcquisitionPlanner;
 use crate::meta::{MetaEngine, WeaknessSignal};
@@ -71,6 +71,7 @@ impl CurriculumBroker {
         let repo = LearningRepo::new(db);
         repo.reprioritize_learning_tasks()?;
         let recent_revision_focus = recent_revision_focus(&repo)?;
+        let recent_replay_window = recent_replay_window(db, 512)?;
 
         let weakness_signals = meta.weakness_report(db, 5)?;
         let focus_domains: Vec<String> = weakness_signals
@@ -140,9 +141,10 @@ impl CurriculumBroker {
                 wm_delta,
                 &working_memory,
                 autonomy,
+                &recent_replay_window,
             )?;
             for task in lane_tasks {
-                push_unique_task_limited(&mut tasks, task, max_per_domain);
+                push_unique_task_limited(&mut tasks, task, max_per_domain, &recent_replay_window);
                 if tasks.len() >= limit {
                     break;
                 }
@@ -198,6 +200,7 @@ impl CurriculumBroker {
                         task,
                     },
                     max_per_domain,
+                    &recent_replay_window,
                 );
                 if tasks.len() >= limit {
                     break;
@@ -205,28 +208,26 @@ impl CurriculumBroker {
             }
         }
         if tasks.is_empty() {
-            let fallback_domains = acquisition_fallback_domains(&combined_focus_domains);
-            for suggestion in
-                planner.suggestions_for_domains(fallback_domains.iter().map(String::as_str))
-            {
-                for task in planner
-                    .heldout_tasks_for_suggestion_with_repo(&repo, &suggestion)?
-                    .into_iter()
-                    .take(limit - tasks.len())
-                {
-                    push_unique_task_limited(
-                        &mut tasks,
-                        CurriculumTask {
-                            lane: CurriculumLane::WeaknessRepair,
-                            rationale: format!("acquisition_seed:{}", suggestion.domain),
-                            task,
-                        },
-                        max_per_domain,
-                    );
-                    if tasks.len() >= limit {
-                        break;
-                    }
-                }
+            let fallback_domains =
+                supplemented_fallback_domains(&combined_focus_domains, self_model, 5);
+            let mut seeded = Vec::new();
+            push_ranked_acquisition_seed_tasks(
+                &repo,
+                &mut seeded,
+                planner,
+                &fallback_domains,
+                CurriculumLane::WeaknessRepair,
+                "acquisition_seed",
+                limit,
+                policy,
+                self_model,
+                wm_delta,
+                &recent_revision_focus,
+                &working_memory,
+                &recent_replay_window,
+            )?;
+            for task in seeded {
+                push_unique_task_limited(&mut tasks, task, max_per_domain, &recent_replay_window);
                 if tasks.len() >= limit {
                     break;
                 }
@@ -276,6 +277,7 @@ impl CurriculumBroker {
                         ),
                         task,
                     },
+                    &recent_replay_window,
                 );
                 if tasks.len() >= limit {
                     break;
@@ -302,7 +304,7 @@ pub struct AutonomousLanePlanner;
 
 impl AutonomousLanePlanner {
     #[allow(clippy::too_many_arguments)]
-    pub fn fill_lane(
+    fn fill_lane(
         &self,
         db: &Db,
         planner: &AcquisitionPlanner,
@@ -313,10 +315,12 @@ impl AutonomousLanePlanner {
         wm_delta: &WorldModelDelta,
         working_memory: &WorkingMemorySnapshot,
         autonomy: &crate::orchestrator::AutonomyConfig,
+        recent_replay_window: &RecentReplayWindow,
     ) -> Result<Vec<CurriculumTask>> {
         let repo = LearningRepo::new(db);
         let mut tasks = Vec::new();
         let recent_revision_focus = recent_revision_focus(&repo)?;
+        let lane_domain_cap = max_tasks_per_domain(budget);
 
         match lane {
             CurriculumLane::WeaknessRepair => {
@@ -334,6 +338,8 @@ impl AutonomousLanePlanner {
                         wm_delta,
                         &recent_revision_focus,
                         working_memory,
+                        recent_replay_window,
+                        lane_domain_cap,
                     )?;
                 }
 
@@ -415,6 +421,7 @@ impl AutonomousLanePlanner {
                                 rationale: format!("weak_domain_repair:{}", domain_score.domain),
                                 task,
                             },
+                            recent_replay_window,
                         );
                         if tasks.len() > before {
                             added_for_domain += 1;
@@ -438,6 +445,8 @@ impl AutonomousLanePlanner {
                     wm_delta,
                     &recent_revision_focus,
                     working_memory,
+                    recent_replay_window,
+                    lane_domain_cap,
                 )?;
             }
             CurriculumLane::WorldModelUncertainty => {
@@ -457,6 +466,8 @@ impl AutonomousLanePlanner {
                     wm_delta,
                     &recent_revision_focus,
                     working_memory,
+                    recent_replay_window,
+                    lane_domain_cap,
                 )?;
                 if tasks.len() < budget
                     && (wm_delta.surprise_score > autonomy.surprise_threshold * 0.5
@@ -476,36 +487,26 @@ impl AutonomousLanePlanner {
                             .map(|row| row.domain.clone())
                             .collect()
                     };
-                    let focus_domains = acquisition_fallback_domains(&focus_domains);
-                    for sug in
-                        planner.suggestions_for_domains(focus_domains.iter().map(String::as_str))
-                    {
-                        for task in planner
-                            .heldout_tasks_for_suggestion_with_repo(&repo, &sug)?
-                            .into_iter()
-                            .take(budget - tasks.len())
-                        {
-                            push_unique_task(
-                                &mut tasks,
-                                CurriculumTask {
-                                    lane: CurriculumLane::WorldModelUncertainty,
-                                    rationale: format!(
-                                        "uncertainty_reduction:{}:recent_rev_contra={}:recent_rev_weakened={}",
-                                        sug.domain,
-                                        recent_revision_focus.contradictions,
-                                        recent_revision_focus.weakened
-                                    ),
-                                    task,
-                                },
-                            );
-                            if tasks.len() >= budget {
-                                break;
-                            }
-                        }
-                        if tasks.len() >= budget {
-                            break;
-                        }
-                    }
+                    let focus_domains =
+                        supplemented_fallback_domains(&focus_domains, self_model, 5);
+                    push_ranked_acquisition_seed_tasks(
+                        &repo,
+                        &mut tasks,
+                        planner,
+                        &focus_domains,
+                        CurriculumLane::WorldModelUncertainty,
+                        &format!(
+                            "uncertainty_reduction:recent_rev_contra={}:recent_rev_weakened={}",
+                            recent_revision_focus.contradictions, recent_revision_focus.weakened
+                        ),
+                        budget,
+                        policy,
+                        self_model,
+                        wm_delta,
+                        &recent_revision_focus,
+                        working_memory,
+                        recent_replay_window,
+                    )?;
                 }
             }
             CurriculumLane::Retention => {
@@ -518,6 +519,7 @@ impl AutonomousLanePlanner {
                             rationale: "scheduled_retention".into(),
                             task,
                         },
+                        recent_replay_window,
                     );
                 }
             }
@@ -533,6 +535,15 @@ struct RecentRevisionFocus {
     contradictions: usize,
     weakened: usize,
     surprise_peak: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecentReplayWindow {
+    total_solved: usize,
+    domain_counts: HashMap<String, usize>,
+    source_counts: HashMap<String, usize>,
+    family_counts: HashMap<String, usize>,
+    canonical_counts: HashMap<String, usize>,
 }
 
 fn recent_revision_focus(repo: &LearningRepo<'_>) -> Result<RecentRevisionFocus> {
@@ -574,6 +585,38 @@ fn recent_revision_focus(repo: &LearningRepo<'_>) -> Result<RecentRevisionFocus>
     }
 
     Ok(focus)
+}
+
+fn recent_replay_window(db: &Db, limit: i64) -> Result<RecentReplayWindow> {
+    let mut window = RecentReplayWindow::default();
+    for episode in EpisodesRepo::new(db).recent_episodes(limit)? {
+        if !episode.solved {
+            continue;
+        }
+        window.total_solved += 1;
+        *window
+            .domain_counts
+            .entry(episode.domain.clone())
+            .or_insert(0usize) += 1;
+        if let Some(source_kind) = episode.metadata.get("source_kind").and_then(Value::as_str) {
+            *window
+                .source_counts
+                .entry(source_kind.to_string())
+                .or_insert(0usize) += 1;
+        }
+        *window
+            .family_counts
+            .entry(expression_replay_penalty_family(
+                &episode.domain,
+                &episode.problem,
+            ))
+            .or_insert(0usize) += 1;
+        *window
+            .canonical_counts
+            .entry(canonical_replay_label(&episode.domain, &episode.problem))
+            .or_insert(0usize) += 1;
+    }
+    Ok(window)
 }
 
 fn summary_count(summary: Option<&Value>, key: &str) -> usize {
@@ -682,6 +725,8 @@ fn fill_from_sources_ranked(
     wm_delta: &WorldModelDelta,
     recent_revision_focus: &RecentRevisionFocus,
     working_memory: &WorkingMemorySnapshot,
+    recent_replay_window: &RecentReplayWindow,
+    max_tasks_per_domain: usize,
 ) -> Result<()> {
     let mut candidates = Vec::new();
     let mut ranked_sources = sources.iter().copied().collect::<Vec<_>>();
@@ -727,16 +772,86 @@ fn fill_from_sources_ranked(
         if tasks.len() >= budget {
             break;
         }
-        push_unique_task(tasks, candidate);
+        push_unique_task_limited(tasks, candidate, max_tasks_per_domain, recent_replay_window);
     }
     Ok(())
 }
 
-fn push_unique_task(tasks: &mut Vec<CurriculumTask>, next: CurriculumTask) {
+#[allow(clippy::too_many_arguments)]
+fn push_ranked_acquisition_seed_tasks(
+    repo: &LearningRepo<'_>,
+    tasks: &mut Vec<CurriculumTask>,
+    planner: &AcquisitionPlanner,
+    domains: &[String],
+    lane: CurriculumLane,
+    rationale: &str,
+    budget: usize,
+    policy: &crate::learning_policy::AutonomousQuotas,
+    self_model: &SelfModelSnapshot,
+    wm_delta: &WorldModelDelta,
+    recent_revision_focus: &RecentRevisionFocus,
+    working_memory: &WorkingMemorySnapshot,
+    recent_replay_window: &RecentReplayWindow,
+) -> Result<()> {
+    if budget == 0 {
+        return Ok(());
+    }
+    let mut candidates = Vec::new();
+    for suggestion in planner.suggestions_for_domains(domains.iter().map(String::as_str)) {
+        for task in planner.heldout_tasks_for_suggestion_with_repo(repo, &suggestion)? {
+            candidates.push(CurriculumTask {
+                lane,
+                rationale: format!("{rationale}:{}", suggestion.domain),
+                task,
+            });
+        }
+    }
+    candidates.sort_by(|a, b| {
+        info_gain_score(
+            &b.task,
+            policy,
+            self_model,
+            wm_delta,
+            recent_revision_focus,
+            working_memory,
+        )
+        .partial_cmp(&info_gain_score(
+            &a.task,
+            policy,
+            self_model,
+            wm_delta,
+            recent_revision_focus,
+            working_memory,
+        ))
+        .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let candidates = diversify_task_front(candidates, budget.min(5));
+    for candidate in candidates {
+        if tasks.len() >= budget {
+            break;
+        }
+        push_unique_task_limited(
+            tasks,
+            candidate,
+            max_tasks_per_domain(budget),
+            recent_replay_window,
+        );
+    }
+    Ok(())
+}
+
+fn push_unique_task(
+    tasks: &mut Vec<CurriculumTask>,
+    next: CurriculumTask,
+    recent_replay_window: &RecentReplayWindow,
+) {
     if tasks
         .iter()
         .any(|task| task.task.task_key == next.task.task_key)
     {
+        return;
+    }
+    if replay_window_blocks_task(&next.task, tasks, recent_replay_window) {
         return;
     }
     tasks.push(next);
@@ -746,6 +861,7 @@ fn push_unique_task_limited(
     tasks: &mut Vec<CurriculumTask>,
     next: CurriculumTask,
     max_tasks_per_domain: usize,
+    recent_replay_window: &RecentReplayWindow,
 ) {
     if tasks
         .iter()
@@ -760,7 +876,95 @@ fn push_unique_task_limited(
     if domain_count >= max_tasks_per_domain {
         return;
     }
+    if replay_window_blocks_task(&next.task, tasks, recent_replay_window) {
+        return;
+    }
     tasks.push(next);
+}
+
+fn replay_window_blocks_task(
+    task: &LearningTask,
+    selected: &[CurriculumTask],
+    recent_replay_window: &RecentReplayWindow,
+) -> bool {
+    if recent_replay_window.total_solved == 0 {
+        return false;
+    }
+
+    let total = recent_replay_window.total_solved as f64;
+    let domain_recent = recent_replay_window
+        .domain_counts
+        .get(&task.domain)
+        .copied()
+        .unwrap_or(0);
+    let domain_share = domain_recent as f64 / total;
+    let selected_same_domain = selected
+        .iter()
+        .filter(|item| item.task.domain == task.domain)
+        .count();
+    if domain_recent >= 96 && domain_share >= 0.60 {
+        return true;
+    }
+    if domain_recent >= 48 && domain_share >= 0.40 && selected_same_domain >= 1 {
+        return true;
+    }
+
+    let family = expression_replay_penalty_family(&task.domain, &task.expression);
+    let family_recent = recent_replay_window
+        .family_counts
+        .get(&family)
+        .copied()
+        .unwrap_or(0);
+    let selected_same_family = selected
+        .iter()
+        .filter(|item| {
+            expression_replay_penalty_family(&item.task.domain, &item.task.expression) == family
+        })
+        .count();
+    if family_recent >= 4 {
+        return true;
+    }
+    if family_recent >= 2 && selected_same_family >= 1 {
+        return true;
+    }
+
+    let canonical = canonical_replay_label(&task.domain, &task.expression);
+    let canonical_recent = recent_replay_window
+        .canonical_counts
+        .get(&canonical)
+        .copied()
+        .unwrap_or(0);
+    let selected_same_canonical = selected
+        .iter()
+        .filter(|item| {
+            canonical_replay_label(&item.task.domain, &item.task.expression) == canonical
+        })
+        .count();
+    if canonical_recent >= 2 {
+        return true;
+    }
+    if canonical_recent >= 1 && selected_same_canonical >= 1 {
+        return true;
+    }
+
+    let source_recent = recent_replay_window
+        .source_counts
+        .get(&task.source_kind)
+        .copied()
+        .unwrap_or(0);
+    let source_share = source_recent as f64 / total;
+    let selected_same_source = selected
+        .iter()
+        .filter(|item| item.task.source_kind == task.source_kind)
+        .count();
+    if task.source_kind == "failure_replay" && source_recent >= 24 && source_share >= 0.18 {
+        return true;
+    }
+    if source_recent >= 160 && source_share >= 0.65 && selected_same_source >= 1 {
+        return true;
+    }
+
+    false
 }
 
 fn info_gain_score(
@@ -814,6 +1018,8 @@ fn info_gain_score(
     }
     score += goal_alignment_bonus(task, policy);
     score += curiosity_bonus(task, policy);
+    score += abstraction_alignment_bonus(task, policy);
+    score += transfer_opportunity_bonus(task, policy);
     score += source_expected_gain_bonus(task, policy, self_model);
     score += workspace_focus_bonus(task, policy);
     score += working_memory.salience_for_domain(&task.domain).min(2.0) * 0.35;
@@ -855,6 +1061,7 @@ fn info_gain_score(
     if symbolic_bias_domain(&task.domain) {
         score -= 0.9;
     }
+    score -= replay_family_penalty(task, policy);
     score -= symbolic_replay_penalty(task);
     score += grounded_prompt_shape_adjustment(task);
     score
@@ -917,6 +1124,55 @@ fn curiosity_bonus(task: &LearningTask, policy: &crate::learning_policy::Autonom
     (curiosity * 0.9).min(1.2)
 }
 
+fn abstraction_alignment_bonus(
+    task: &LearningTask,
+    policy: &crate::learning_policy::AutonomousQuotas,
+) -> f64 {
+    let pressure = policy
+        .abstraction_pressure
+        .get(&task.domain)
+        .copied()
+        .unwrap_or(0.0);
+    if pressure <= 0.0 {
+        return 0.0;
+    }
+    let multiplier = if matches!(
+        task.source_kind.as_str(),
+        "transfer_probe" | "concept_generalization" | "grounded_review"
+    ) {
+        1.0
+    } else {
+        0.35
+    };
+    pressure.min(1.2) * multiplier
+}
+
+fn transfer_opportunity_bonus(
+    task: &LearningTask,
+    policy: &crate::learning_policy::AutonomousQuotas,
+) -> f64 {
+    let pressure = policy
+        .transfer_opportunity_pressure
+        .get(&task.domain)
+        .copied()
+        .unwrap_or(0.0);
+    if pressure <= 0.0 {
+        return 0.0;
+    }
+    let task_bonus = if task.source_kind == "transfer_probe"
+        || task
+            .last_result
+            .get("generator_kind")
+            .and_then(Value::as_str)
+            == Some("abstraction_transfer")
+    {
+        1.0
+    } else {
+        0.25
+    };
+    pressure.min(1.4) * task_bonus
+}
+
 fn workspace_focus_bonus(
     task: &LearningTask,
     policy: &crate::learning_policy::AutonomousQuotas,
@@ -933,6 +1189,52 @@ fn workspace_focus_bonus(
         }
     }
     bonus
+}
+
+fn replay_family_penalty(
+    task: &LearningTask,
+    policy: &crate::learning_policy::AutonomousQuotas,
+) -> f64 {
+    let explicit_family = task
+        .last_result
+        .get("mutation_family")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            task.last_result
+                .get("generator_kind")
+                .and_then(Value::as_str)
+        })
+        .map(normalize_replay_penalty_label);
+    let derived_family = expression_replay_penalty_family(&task.domain, &task.expression);
+    let mut penalty = 0.0;
+    if let Some(family) = explicit_family {
+        penalty += policy
+            .replay_family_penalty
+            .get(&family)
+            .copied()
+            .unwrap_or(0.0);
+        penalty += policy
+            .replay_family_penalty
+            .get(&format!("family::{family}"))
+            .copied()
+            .unwrap_or(0.0);
+    }
+    penalty += policy
+        .replay_family_penalty
+        .get(&format!("family::{derived_family}"))
+        .copied()
+        .unwrap_or(0.0);
+    penalty += policy
+        .replay_family_penalty
+        .get(&format!("domain::{}", task.domain))
+        .copied()
+        .unwrap_or(0.0);
+    penalty += policy
+        .replay_family_penalty
+        .get(&format!("source::{}", task.source_kind))
+        .copied()
+        .unwrap_or(0.0);
+    penalty
 }
 
 fn default_source_expected_gain(source_kind: &str) -> f64 {
@@ -1063,6 +1365,126 @@ fn acquisition_fallback_domains(domains: &[String]) -> Vec<String> {
     }
 }
 
+fn supplemented_fallback_domains(
+    domains: &[String],
+    self_model: &SelfModelSnapshot,
+    target_count: usize,
+) -> Vec<String> {
+    let mut out = acquisition_fallback_domains(domains);
+    for domain in self_model
+        .weak_domains
+        .iter()
+        .map(|row| row.domain.as_str())
+        .filter(|domain| !symbolic_bias_domain(domain))
+    {
+        if out.iter().any(|existing| existing == domain) {
+            continue;
+        }
+        out.push(domain.to_string());
+        if out.len() >= target_count {
+            break;
+        }
+    }
+    if out.is_empty() {
+        acquisition_fallback_domains(domains)
+    } else {
+        out
+    }
+}
+
+fn expression_replay_penalty_family(domain: &str, expression: &str) -> String {
+    let trimmed = expression.trim();
+    let label = if let Some((prefix, _)) = trimmed.split_once(':') {
+        let words = prefix.split_whitespace().count();
+        if (2..=18).contains(&words) {
+            prefix.trim().to_string()
+        } else {
+            trimmed
+                .split_whitespace()
+                .take(10)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    } else {
+        trimmed
+            .split_whitespace()
+            .take(10)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!("{domain}::{}", normalize_replay_penalty_label(&label))
+}
+
+fn canonical_replay_label(domain: &str, expression: &str) -> String {
+    format!("{domain}::{}", canonical_replay_expression(expression))
+}
+
+fn canonical_replay_expression(expression: &str) -> String {
+    let mut current = expression.trim().to_string();
+    for _ in 0..8 {
+        let next = unwrap_replay_prompt(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    normalize_expression(&current)
+}
+
+fn unwrap_replay_prompt(expression: &str) -> String {
+    let trimmed = expression.trim();
+    if let Some(rest) = trimmed.strip_prefix("Restate this idea in different words:") {
+        return rest.trim().to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("Using evidence, explain why") {
+        return rest.trim().to_string();
+    }
+    for prefix in [
+        "Grounded relation check:",
+        "Grounded causal check:",
+        "Grounded procedure check:",
+        "Grounded concrete-case check:",
+        "Grounded critique check:",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some((_, rhs)) = rest.rsplit_once(':') {
+                return rhs.trim().to_string();
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Apply the same idea to a fresh ") {
+        if let Some((_, rhs)) = rest.split_once(" case:") {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Apply this ") {
+        if let Some((_, rhs)) = rest.split_once(" case:") {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Explain in words what relationship ") {
+        if let Some(core) = rest.strip_suffix(" expresses") {
+            return core.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_replay_penalty_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut last_was_sep = false;
+    for ch in value.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_was_sep = false;
+        } else if !last_was_sep {
+            out.push('_');
+            last_was_sep = true;
+        }
+    }
+    out.trim_matches('_').chars().take(72).collect()
+}
+
 fn diversify_task_front(
     mut tasks: Vec<CurriculumTask>,
     target_unique: usize,
@@ -1148,6 +1570,9 @@ mod tests {
             source_expected_gain: HashMap::new(),
             goal_weights: HashMap::new(),
             curiosity_weights: HashMap::new(),
+            abstraction_pressure: HashMap::new(),
+            transfer_opportunity_pressure: HashMap::new(),
+            replay_family_penalty: HashMap::new(),
             global_difficulty: 0.5,
             frontier_quota: 0.2,
             workspace_focus_domain: None,
@@ -1637,6 +2062,7 @@ mod tests {
                 &WorldModelDelta::default(),
                 &WorkingMemorySnapshot::empty("general", None),
                 &crate::orchestrator::AutonomyConfig::default(),
+                &RecentReplayWindow::default(),
             )
             .unwrap();
 
@@ -1875,5 +2301,204 @@ mod tests {
             .map(|task| task.task.task_key)
             .collect();
         assert_eq!(diversified_keys, original_keys);
+    }
+
+    #[test]
+    fn supplemented_fallback_domains_expands_narrow_focus_with_more_weak_domains() {
+        let self_model = SelfModelSnapshot {
+            weak_domains: vec![
+                crate::self_model::DomainScore {
+                    domain: "knowledge".into(),
+                    solve_rate: 0.8,
+                    pending_tasks: 0,
+                    unstable_concept_count: 0,
+                    priority: 1.0,
+                },
+                crate::self_model::DomainScore {
+                    domain: "chemistry".into(),
+                    solve_rate: 0.78,
+                    pending_tasks: 0,
+                    unstable_concept_count: 0,
+                    priority: 1.0,
+                },
+                crate::self_model::DomainScore {
+                    domain: "physics".into(),
+                    solve_rate: 0.7,
+                    pending_tasks: 0,
+                    unstable_concept_count: 0,
+                    priority: 1.0,
+                },
+                crate::self_model::DomainScore {
+                    domain: "technology".into(),
+                    solve_rate: 0.75,
+                    pending_tasks: 0,
+                    unstable_concept_count: 0,
+                    priority: 1.0,
+                },
+            ],
+            ..SelfModelSnapshot::default()
+        };
+
+        let domains = supplemented_fallback_domains(
+            &["knowledge".to_string(), "chemistry".to_string()],
+            &self_model,
+            4,
+        );
+        assert_eq!(domains.len(), 4);
+        assert_eq!(domains[0], "knowledge");
+        assert_eq!(domains[1], "chemistry");
+        assert!(domains.contains(&"physics".to_string()));
+        assert!(domains.contains(&"technology".to_string()));
+    }
+
+    #[test]
+    fn replay_family_penalty_applies_domain_source_and_expression_family_keys() {
+        let mut policy = test_policy();
+        policy
+            .replay_family_penalty
+            .insert("domain::knowledge".into(), 0.5);
+        policy
+            .replay_family_penalty
+            .insert("source::dataset".into(), 0.25);
+        policy
+            .replay_family_penalty
+            .insert("family::knowledge::grounded_causal_check".into(), 0.75);
+
+        let task = LearningTask {
+            task_key: "k".into(),
+            domain: "knowledge".into(),
+            expression: "Grounded causal check: In knowledge, identify one concrete cause -> effect link and cite the supporting evidence".into(),
+            source_kind: "dataset".into(),
+            artifact_key: "a".into(),
+            suite_name: "s".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: Value::Null,
+        };
+
+        assert!((replay_family_penalty(&task, &policy) - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn replay_window_hard_cap_blocks_hot_family() {
+        let task = LearningTask {
+            task_key: "hot".into(),
+            domain: "knowledge".into(),
+            expression: "Grounded causal check: In knowledge, identify one concrete cause -> effect link and cite the supporting evidence".into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "a".into(),
+            suite_name: "s".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: Value::Null,
+        };
+        let recent = RecentReplayWindow {
+            total_solved: 128,
+            family_counts: HashMap::from([(
+                expression_replay_penalty_family(&task.domain, &task.expression),
+                6usize,
+            )]),
+            canonical_counts: HashMap::from([(
+                canonical_replay_label(&task.domain, &task.expression),
+                6usize,
+            )]),
+            ..RecentReplayWindow::default()
+        };
+        assert!(replay_window_blocks_task(&task, &[], &recent));
+    }
+
+    #[test]
+    fn replay_window_blocks_dominant_failure_replay_source() {
+        let task = LearningTask {
+            task_key: "replay".into(),
+            domain: "chemistry".into(),
+            expression: "Explain how pressure, volume, temperature, and amount of gas constrain the same physical state".into(),
+            source_kind: "failure_replay".into(),
+            artifact_key: "a".into(),
+            suite_name: "s".into(),
+            priority: 1.0,
+            heldout: false,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: Value::Null,
+        };
+        let recent = RecentReplayWindow {
+            total_solved: 200,
+            source_counts: HashMap::from([("failure_replay".into(), 80usize)]),
+            ..RecentReplayWindow::default()
+        };
+        assert!(replay_window_blocks_task(&task, &[], &recent));
+    }
+
+    #[test]
+    fn transfer_opportunity_pressure_boosts_matching_transfer_probe() {
+        let self_model = SelfModelSnapshot::default();
+        let wm_delta = WorldModelDelta::default();
+        let working_memory = WorkingMemorySnapshot::empty("general", None);
+        let recent_focus = RecentRevisionFocus::default();
+        let mut policy = test_policy();
+        policy
+            .transfer_opportunity_pressure
+            .insert("technology".into(), 1.1);
+
+        let focused = LearningTask {
+            task_key: "focused-transfer".into(),
+            domain: "technology".into(),
+            expression: "Grounded relation check: technology claim".into(),
+            source_kind: "transfer_probe".into(),
+            artifact_key: "focused".into(),
+            suite_name: "abstraction_transfer::algebra::technology".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: serde_json::json!({
+                "generator_kind": "abstraction_transfer",
+                "mutation_family": "abstraction_transfer",
+            }),
+        };
+        let other = LearningTask {
+            task_key: "other-transfer".into(),
+            domain: "physics".into(),
+            expression: "Grounded relation check: physics claim".into(),
+            source_kind: "transfer_probe".into(),
+            artifact_key: "other".into(),
+            suite_name: "test".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: serde_json::json!({
+                "generator_kind": "abstraction_transfer",
+                "mutation_family": "abstraction_transfer",
+            }),
+        };
+
+        assert!(
+            info_gain_score(
+                &focused,
+                &policy,
+                &self_model,
+                &wm_delta,
+                &recent_focus,
+                &working_memory
+            ) > info_gain_score(
+                &other,
+                &policy,
+                &self_model,
+                &wm_delta,
+                &recent_focus,
+                &working_memory
+            )
+        );
     }
 }

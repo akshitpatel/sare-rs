@@ -7,6 +7,10 @@ pub mod repos;
 pub mod runtime_state;
 pub mod schema;
 
+pub use repos::abstractions::{
+    AbstractionEvidence, AbstractionKind, AbstractionOrigin, AbstractionRecord, AbstractionRepo,
+    AbstractionStatus, PredictionLedgerEntry, TransferDistance, TransferOpportunity,
+};
 pub use repos::concept_formation::{
     ConceptMergeSuggestion, ConceptRule, ConceptScore, ConceptSplitSuggestion, DomainConceptCount,
 };
@@ -17,9 +21,9 @@ pub use repos::learned_transforms::{
 };
 pub use repos::learning::{
     ArtifactRecord, ArtifactSummary, DomainLiveRateRow, FrontierTask, GroundedSummary,
-    LearningTask, RescueRow, RetentionSummary, RunMarker, SnapshotRecord, SourceReuseRow,
-    SourceTaskCount, StrategyOutcomeUpdate, StrategyScore, TaskQueueSummary, TaskResultUpdate,
-    TransferEvent, TransferStats, TransferSuiteRow,
+    LearningTask, RescueRow, RetentionSummary, RunMarker, SnapshotArchiveReport, SnapshotRecord,
+    SourceReuseRow, SourceTaskCount, StrategyOutcomeUpdate, StrategyScore, TaskQueueSummary,
+    TaskResultUpdate, TransferEvent, TransferStats, TransferSuiteRow,
 };
 pub use repos::world_model::{Belief, CausalLink, Fact, WorldModelReport};
 pub use repos::{ConceptFormationRepo, EpisodesRepo, LearningRepo, WorldModelRepo};

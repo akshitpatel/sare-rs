@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use sare_memory::Db;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -80,6 +81,7 @@ pub async fn fetch_and_ingest_async(
         .send()
         .await
         .with_context(|| format!("GET {}", url))?;
+    let status = response.status();
 
     // Only process HTML/text
     let content_type = response
@@ -104,6 +106,19 @@ pub async fn fetch_and_ingest_async(
     // Strip HTML tags for plain text
     let plain = strip_html(&text);
     let text_bytes = plain.len();
+    if should_skip_page(url, status.as_u16(), &plain) {
+        tracing::debug!(
+            url,
+            status = status.as_u16(),
+            "web-learner: skipping invalid or interstitial page"
+        );
+        return Ok(WebFetchReport {
+            url: url.to_string(),
+            text_bytes,
+            skipped: true,
+            ..Default::default()
+        });
+    }
 
     let ingest_report = ingest_text(&plain, url, db)?;
 
@@ -122,6 +137,34 @@ fn extract_hostname(url: &str) -> String {
         .trim_start_matches("https://")
         .trim_start_matches("http://");
     after_scheme.split('/').next().unwrap_or("").to_lowercase()
+}
+
+fn should_skip_page(url: &str, status_code: u16, plain: &str) -> bool {
+    if status_code >= 400 {
+        return true;
+    }
+    let normalized: Cow<'_, str> = if plain.len() > 12_000 {
+        Cow::Owned(plain[..12_000].to_lowercase())
+    } else {
+        Cow::Owned(plain.to_lowercase())
+    };
+    let body = normalized.as_ref();
+    if body.contains("just a moment")
+        && (body.contains("enable javascript and cookies to continue")
+            || body.contains("cf-browser-verification")
+            || body.contains("cloudflare"))
+    {
+        return true;
+    }
+    if url.contains("wikipedia.org/wiki/")
+        && (body.contains("wikipedia does not have an article with this exact name")
+            || body
+                .contains("titles on wikipedia are case sensitive except for the first character")
+            || body.contains("there is currently no text in this page"))
+    {
+        return true;
+    }
+    false
 }
 
 fn strip_html(html: &str) -> String {
@@ -166,4 +209,46 @@ fn strip_html(html: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_page;
+
+    #[test]
+    fn skips_http_error_pages() {
+        assert!(should_skip_page(
+            "https://example.com/missing",
+            404,
+            "Not found"
+        ));
+    }
+
+    #[test]
+    fn skips_wikipedia_missing_article_pages() {
+        assert!(should_skip_page(
+            "https://en.wikipedia.org/wiki/Universal_scalability_law",
+            404,
+            "Titles on Wikipedia are case sensitive except for the first character; \
+             please check alternative capitalizations and consider adding a redirect here"
+        ));
+    }
+
+    #[test]
+    fn skips_cloudflare_interstitials() {
+        assert!(should_skip_page(
+            "https://example.com/",
+            403,
+            "Just a moment... Enable JavaScript and cookies to continue Cloudflare"
+        ));
+    }
+
+    #[test]
+    fn keeps_normal_article_pages() {
+        assert!(!should_skip_page(
+            "https://en.wikipedia.org/wiki/Scalability",
+            200,
+            "Scalability is the property of a system to handle a growing amount of work."
+        ));
+    }
 }

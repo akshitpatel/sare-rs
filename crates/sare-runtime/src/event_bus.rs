@@ -242,6 +242,89 @@ pub mod events {
             "timestamp": chrono::Utc::now().to_rfc3339(),
         })
     }
+
+    /// Create an abstraction_candidate event payload.
+    pub fn abstraction_candidate(
+        abstraction_id: &str,
+        domain: &str,
+        kind: &str,
+        salience: f64,
+        payload: Value,
+    ) -> Value {
+        json!({
+            "abstraction_id": abstraction_id,
+            "domain": domain,
+            "kind": kind,
+            "salience": salience.clamp(0.0, 1.0),
+            "payload": payload,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
+    /// Create a transfer_opportunity event payload.
+    pub fn transfer_opportunity(
+        opportunity_id: &str,
+        abstraction_id: &str,
+        source_domain: &str,
+        target_domain: &str,
+        confidence: f64,
+        payload: Value,
+    ) -> Value {
+        json!({
+            "transfer_opportunity_id": opportunity_id,
+            "abstraction_id": abstraction_id,
+            "source_domain": source_domain,
+            "target_domain": target_domain,
+            "confidence": confidence.clamp(0.0, 1.0),
+            "payload": payload,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
+    /// Create a prediction_gap event payload.
+    pub fn prediction_gap(
+        domain: &str,
+        source_kind: &str,
+        expression: &str,
+        surprise: f64,
+        payload: Value,
+    ) -> Value {
+        json!({
+            "domain": domain,
+            "source_kind": source_kind,
+            "expression": expression,
+            "surprise": surprise,
+            "payload": payload,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
+    /// Create a replay_hotspot event payload.
+    pub fn replay_hotspot(
+        domain: &str,
+        expression: &str,
+        repeat_count: usize,
+        salience: f64,
+    ) -> Value {
+        json!({
+            "domain": domain,
+            "expression": expression,
+            "repeat_count": repeat_count,
+            "salience": salience.clamp(0.0, 1.0),
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
+    /// Create a frontier_pressure event payload.
+    pub fn frontier_pressure(domain: &str, pending: usize, salience: f64, payload: Value) -> Value {
+        json!({
+            "domain": domain,
+            "pending": pending,
+            "salience": salience.clamp(0.0, 1.0),
+            "payload": payload,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+    }
 }
 
 #[cfg(test)]

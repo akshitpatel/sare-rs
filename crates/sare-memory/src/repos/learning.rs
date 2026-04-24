@@ -1,10 +1,13 @@
 use crate::runtime_state::{RuntimeHeartbeat, RuntimeRole, RuntimeStatus};
 use crate::schema::Db;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunMarker {
@@ -90,6 +93,15 @@ pub struct SnapshotRecord {
     pub created_at: DateTime<Utc>,
     pub scope: String,
     pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SnapshotArchiveReport {
+    pub archived_rows: usize,
+    pub deleted_rows: usize,
+    pub scopes_touched: usize,
+    pub vacuumed: bool,
+    pub archive_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -215,9 +227,22 @@ pub struct LearningRepo<'a> {
 const EXACT_PENDING_REPLAY_COOLDOWN_MINUTES: i64 = 120;
 const EXACT_PENDING_REPLAY_THRESHOLD: i64 = 3;
 const SUCCESSFUL_HELDOUT_REPLAY_COOLDOWN_MINUTES: i64 = 240;
+const REPLAY_SENSITIVE_ATTEMPT_COOLDOWN_MINUTES: i64 = 240;
 
 fn acquisition_replay_source(source_kind: &str) -> bool {
     matches!(source_kind, "dataset" | "book" | "wikipedia")
+}
+
+fn replay_sensitive_source(source_kind: &str) -> bool {
+    acquisition_replay_source(source_kind)
+        || matches!(
+            source_kind,
+            "retention_review"
+                | "grounded_review"
+                | "uncertainty_reduction"
+                | "contradiction_probe"
+                | "transfer_probe"
+        )
 }
 
 impl<'a> LearningRepo<'a> {
@@ -290,11 +315,142 @@ impl<'a> LearningRepo<'a> {
     }
 
     pub fn save_snapshot(&self, scope: &str, payload: &Value) -> Result<()> {
+        let payload_json = serde_json::to_string(payload)?;
         self.db.conn().execute(
             "INSERT INTO learning_snapshots (scope, payload_json) VALUES (?1, ?2)",
-            params![scope, serde_json::to_string(payload)?],
+            params![scope, payload_json],
         )?;
+        self.prune_snapshot_scope(scope, snapshot_retention(scope))?;
         Ok(())
+    }
+
+    pub fn archive_and_prune_snapshots(
+        &self,
+        keep_default: i64,
+        vacuum: bool,
+    ) -> Result<SnapshotArchiveReport> {
+        if self.db.path() == Path::new(":memory:") {
+            return Ok(SnapshotArchiveReport::default());
+        }
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT DISTINCT scope
+             FROM learning_snapshots
+             ORDER BY scope ASC",
+        )?;
+        let scopes = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut report = SnapshotArchiveReport {
+            archive_dir: self
+                .snapshot_archive_root()
+                .map(|dir| dir.display().to_string()),
+            ..SnapshotArchiveReport::default()
+        };
+        for scope in scopes {
+            let keep = snapshot_retention(scope.as_str()).max(keep_default);
+            let scope_report = self.prune_snapshot_scope(scope.as_str(), keep)?;
+            if scope_report.archived_rows > 0 || scope_report.deleted_rows > 0 {
+                report.scopes_touched += 1;
+                report.archived_rows += scope_report.archived_rows;
+                report.deleted_rows += scope_report.deleted_rows;
+            }
+        }
+        if vacuum && report.deleted_rows > 0 {
+            self.db.conn().execute_batch("VACUUM")?;
+            report.vacuumed = true;
+        }
+        Ok(report)
+    }
+
+    fn prune_snapshot_scope(&self, scope: &str, keep: i64) -> Result<SnapshotArchiveReport> {
+        if self.db.path() == Path::new(":memory:") || keep < 0 {
+            return Ok(SnapshotArchiveReport::default());
+        }
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT id, created_at, payload_json
+             FROM learning_snapshots
+             WHERE scope = ?1
+             ORDER BY id DESC
+             LIMIT -1 OFFSET ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![scope, keep], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            return Ok(SnapshotArchiveReport::default());
+        }
+
+        self.archive_snapshot_rows(scope, &rows)?;
+
+        let ids = rows
+            .iter()
+            .map(|(id, _, _)| id.to_string())
+            .collect::<Vec<_>>();
+        let mut deleted_rows = 0usize;
+        for chunk in ids.chunks(256) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("DELETE FROM learning_snapshots WHERE id IN ({placeholders})");
+            deleted_rows += self
+                .db
+                .conn()
+                .execute(&sql, params_from_iter(chunk.iter().map(|id| id.as_str())))?;
+        }
+
+        Ok(SnapshotArchiveReport {
+            archived_rows: rows.len(),
+            deleted_rows,
+            scopes_touched: 1,
+            vacuumed: false,
+            archive_dir: self
+                .snapshot_archive_root()
+                .map(|dir| dir.display().to_string()),
+        })
+    }
+
+    fn archive_snapshot_rows(&self, scope: &str, rows: &[(i64, String, String)]) -> Result<()> {
+        let Some(root) = self.snapshot_archive_root() else {
+            return Ok(());
+        };
+        fs::create_dir_all(&root)?;
+        let archive_path = root.join(format!("{}.jsonl", sanitize_snapshot_scope(scope)));
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&archive_path)
+            .with_context(|| format!("open snapshot archive {}", archive_path.display()))?;
+        let mut writer = BufWriter::new(file);
+        for (id, created_at, payload_json) in rows.iter().rev() {
+            let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
+            let line = serde_json::to_string(&json!({
+                "id": id,
+                "created_at": created_at,
+                "scope": scope,
+                "payload": payload,
+            }))?;
+            writer.write_all(line.as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn snapshot_archive_root(&self) -> Option<PathBuf> {
+        let db_path = self.db.path();
+        if db_path == Path::new(":memory:") {
+            return None;
+        }
+        db_path
+            .parent()
+            .map(|parent| parent.join("snapshot_archive"))
     }
 
     pub fn upsert_trainer_stat(&self, key: &str, value: &Value) -> Result<()> {
@@ -489,21 +645,32 @@ impl<'a> LearningRepo<'a> {
     fn aggregate_transfer_stats_from_events(&self) -> Result<Option<TransferStats>> {
         let mut stmt = self.db.conn().prepare_cached(
             "SELECT
-                COUNT(*) AS runtime_attempts,
                 COALESCE(SUM(CASE
-                    WHEN ep.solved = 1 OR te.verified = 1 THEN 1
+                    WHEN te.evaluation_type IN ('runtime', 'runtime_event') THEN 1
+                    ELSE 0
+                END), 0) AS runtime_attempts,
+                COALESCE(SUM(CASE
+                    WHEN te.evaluation_type IN ('runtime', 'runtime_event')
+                         AND (ep.solved = 1 OR te.verified = 1) THEN 1
                     ELSE 0
                 END), 0) AS runtime_successes,
                 COALESCE(SUM(CASE
-                    WHEN te.evaluation_type = 'heldout' THEN 1
+                    WHEN te.evaluation_type IN ('heldout', 'suite_benchmark') THEN 1
                     ELSE 0
                 END), 0) AS verified_runs,
                 COALESCE(SUM(CASE
-                    WHEN te.verified = 1 THEN 1
+                    WHEN te.evaluation_type IN ('heldout', 'suite_benchmark')
+                         AND te.verified = 1 THEN 1
                     ELSE 0
                 END), 0) AS verified_successes,
-                COALESCE(SUM(te.heldout_target_wins), 0) AS heldout_wins,
-                COALESCE(SUM(te.heldout_target_tests), 0) AS heldout_tests
+                COALESCE(SUM(CASE
+                    WHEN te.evaluation_type IN ('heldout', 'suite_benchmark') THEN te.heldout_target_wins
+                    ELSE 0
+                END), 0) AS heldout_wins,
+                COALESCE(SUM(CASE
+                    WHEN te.evaluation_type IN ('heldout', 'suite_benchmark') THEN te.heldout_target_tests
+                    ELSE 0
+                END), 0) AS heldout_tests
              FROM transfer_events te
              LEFT JOIN episodes ep ON ep.uuid = te.solve_uuid",
         )?;
@@ -796,11 +963,22 @@ impl<'a> LearningRepo<'a> {
         if recent_attempts >= EXACT_PENDING_REPLAY_THRESHOLD {
             return Ok(true);
         }
+        if replay_sensitive_source(&task.source_kind) {
+            let canonical_attempts = self.recent_canonical_expression_count(
+                &task.domain,
+                &task.expression,
+                REPLAY_SENSITIVE_ATTEMPT_COOLDOWN_MINUTES,
+                false,
+            )?;
+            if canonical_attempts >= EXACT_PENDING_REPLAY_THRESHOLD {
+                return Ok(true);
+            }
+        }
         Ok(self.recent_success_cooldown_hit(task)?)
     }
 
     fn recent_success_cooldown_hit(&self, task: &LearningTask) -> Result<bool> {
-        if !task.heldout || !acquisition_replay_source(&task.source_kind) {
+        if !task.heldout || !replay_sensitive_source(&task.source_kind) {
             return Ok(false);
         }
         let recent_successes = self.recent_expression_success_count(
@@ -808,7 +986,54 @@ impl<'a> LearningRepo<'a> {
             &task.expression,
             SUCCESSFUL_HELDOUT_REPLAY_COOLDOWN_MINUTES,
         )?;
-        Ok(recent_successes >= 1)
+        if recent_successes >= 1 {
+            return Ok(true);
+        }
+        let canonical = canonical_replay_expression(&task.expression);
+        if canonical.is_empty() || canonical == normalize_learning_expression(&task.expression) {
+            return Ok(false);
+        }
+        let canonical_successes = self.recent_canonical_expression_count(
+            &task.domain,
+            &task.expression,
+            SUCCESSFUL_HELDOUT_REPLAY_COOLDOWN_MINUTES,
+            true,
+        )?;
+        Ok(canonical_successes >= 1)
+    }
+
+    fn recent_canonical_expression_count(
+        &self,
+        domain: &str,
+        expression: &str,
+        minutes: i64,
+        solved_only: bool,
+    ) -> Result<i64> {
+        let canonical = canonical_replay_expression(expression);
+        if canonical.is_empty() {
+            return Ok(0);
+        }
+        let window = format!("-{minutes} minutes");
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT problem, solved
+             FROM episodes
+             WHERE domain = ?1
+               AND created_at >= datetime('now', ?2)",
+        )?;
+        let rows = stmt.query_map(params![domain, window], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        let mut count = 0i64;
+        for row in rows {
+            let (problem, solved) = row?;
+            if solved_only && !solved {
+                continue;
+            }
+            if canonical_replay_expression(&problem) == canonical {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub fn recent_expression_attempt_count(
@@ -1338,6 +1563,19 @@ impl<'a> LearningRepo<'a> {
                 Err(err)
             }
         }
+    }
+
+    pub fn requeue_running_tasks(&self, reason: &Value) -> Result<usize> {
+        let reason_json = serde_json::to_string(reason)?;
+        let updated = self.db.conn().execute(
+            "UPDATE learning_tasks
+             SET status = 'pending',
+                 last_result_json = ?1,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE status = 'running'",
+            params![reason_json],
+        )?;
+        Ok(updated)
     }
 
     pub fn mark_learning_tasks_obsolete(&self, task_keys: &[String], reason: &Value) -> Result<()> {
@@ -1981,6 +2219,45 @@ fn parse_dt(value: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
+fn snapshot_retention(scope: &str) -> i64 {
+    match scope {
+        "runtime"
+        | "learning_live"
+        | "learning_audit"
+        | "dashboard_payload"
+        | "runtime_intelligence"
+        | "working_memory"
+        | "working_attention_training"
+        | "world_model_revision"
+        | "hypothesis_feedback"
+        | "workspace_focus" => 64,
+        "workspace_focus_history"
+        | "latent_memory"
+        | "generalization_eval_verification"
+        | "generalization_retention"
+        | "candidate_verification"
+        | "embeddings_index" => 32,
+        "file_learning_import" | "file_learning_folder_import" => 8,
+        _ => 16,
+    }
+}
+
+fn sanitize_snapshot_scope(scope: &str) -> String {
+    let mut out = String::with_capacity(scope.len());
+    for ch in scope.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "snapshot".to_string()
+    } else {
+        out
+    }
+}
+
 fn normalize_learning_expression(expression: &str) -> String {
     expression
         .split_whitespace()
@@ -1990,11 +2267,91 @@ fn normalize_learning_expression(expression: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn canonical_replay_expression(expression: &str) -> String {
+    let mut current = expression.trim().to_string();
+    for _ in 0..8 {
+        let next = unwrap_replay_prompt(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    normalize_learning_expression(&current)
+}
+
+fn unwrap_replay_prompt(expression: &str) -> String {
+    let trimmed = expression.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("Restate this idea in different words:") {
+        return rest.trim().to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("Using evidence, explain why") {
+        return rest.trim().to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("Grounded relation check:") {
+        if let Some((_, rhs)) = rest.rsplit_once(':') {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Grounded causal check:") {
+        if let Some((_, rhs)) = rest.rsplit_once(':') {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Grounded procedure check:") {
+        if let Some((_, rhs)) = rest.rsplit_once(':') {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Grounded concrete-case check:") {
+        if let Some((_, rhs)) = rest.rsplit_once(':') {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Grounded critique check:") {
+        if let Some((_, rhs)) = rest.rsplit_once(':') {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Apply the same idea to a fresh ") {
+        if let Some((_, rhs)) = rest.split_once(" case:") {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Apply this ") {
+        if let Some((_, rhs)) = rest.split_once(" case:") {
+            return rhs.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Explain in words what relationship ") {
+        if let Some(core) = rest.strip_suffix(" expresses") {
+            return core.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Give a real-world case where ") {
+        if let Some(core) = rest.strip_suffix(" matters") {
+            return core.trim().to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Write the core relationship symbolically for:") {
+        return rest.trim().to_string();
+    }
+    if lower.starts_with("identify the implementation pattern for this ")
+        && lower.contains(" in code:")
+    {
+        if let Some((_, rhs)) = trimmed.rsplit_once(':') {
+            return rhs.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{schema::Db, ConceptFormationRepo, ConceptRule, Episode, EpisodesRepo};
     use chrono::Utc;
+    use tempfile::tempdir;
 
     #[test]
     fn repo_roundtrips_transfer_stats_and_heartbeat() {
@@ -2076,8 +2433,8 @@ mod tests {
         .unwrap();
 
         let stats = repo.transfer_stats().unwrap();
-        assert_eq!(stats.runtime_transfer_attempts, 2);
-        assert_eq!(stats.runtime_transfer_successes, 1);
+        assert_eq!(stats.runtime_transfer_attempts, 0);
+        assert_eq!(stats.runtime_transfer_successes, 0);
         assert_eq!(stats.verified_transfer_runs, 2);
         assert_eq!(stats.verified_transfer_successes, 1);
         assert_eq!(stats.heldout_target_wins, 1);
@@ -2128,6 +2485,70 @@ mod tests {
         assert_eq!(verified[0].artifact_key, "a");
         assert_eq!(rescue[0].rescues, 1);
         assert_eq!(queue.pending, 1);
+    }
+
+    #[test]
+    fn save_snapshot_keeps_recent_rows_in_sqlite_and_archives_older_rows() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("sare.db");
+        let db = Db::open(&db_path).unwrap();
+        let repo = LearningRepo::new(&db);
+
+        for i in 0..70 {
+            repo.save_snapshot("runtime", &json!({ "tick": i }))
+                .unwrap();
+        }
+
+        let recent = repo.recent_snapshots("runtime", 100).unwrap();
+        assert_eq!(recent.len(), 64);
+        assert_eq!(recent.first().unwrap().payload["tick"], 6);
+        assert_eq!(recent.last().unwrap().payload["tick"], 69);
+
+        let archive_path = dir.path().join("snapshot_archive").join("runtime.jsonl");
+        assert!(archive_path.exists(), "expected {}", archive_path.display());
+        let archive = std::fs::read_to_string(&archive_path).unwrap();
+        let archived = archive.lines().collect::<Vec<_>>();
+        assert_eq!(archived.len(), 6);
+        let first: Value = serde_json::from_str(archived.first().unwrap()).unwrap();
+        let last: Value = serde_json::from_str(archived.last().unwrap()).unwrap();
+        assert_eq!(first["payload"]["tick"], 0);
+        assert_eq!(last["payload"]["tick"], 5);
+    }
+
+    #[test]
+    fn archive_and_prune_snapshots_moves_existing_history_to_jsonl() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("sare.db");
+        let db = Db::open(&db_path).unwrap();
+        let repo = LearningRepo::new(&db);
+
+        for i in 0..12 {
+            db.conn()
+                .execute(
+                    "INSERT INTO learning_snapshots (scope, payload_json) VALUES (?1, ?2)",
+                    params![
+                        "file_learning_import",
+                        serde_json::to_string(&json!({ "row": i })).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+
+        let report = repo.archive_and_prune_snapshots(8, false).unwrap();
+        assert_eq!(report.archived_rows, 4);
+        assert_eq!(report.deleted_rows, 4);
+
+        let recent = repo.recent_snapshots("file_learning_import", 32).unwrap();
+        assert_eq!(recent.len(), 8);
+        assert_eq!(recent.first().unwrap().payload["row"], 4);
+        assert_eq!(recent.last().unwrap().payload["row"], 11);
+
+        let archive_path = dir
+            .path()
+            .join("snapshot_archive")
+            .join("file_learning_import.jsonl");
+        let archive = std::fs::read_to_string(&archive_path).unwrap();
+        assert!(archive.lines().count() >= 4);
     }
 
     #[test]
@@ -2649,5 +3070,104 @@ mod tests {
             .learning_task("technology::dataset::fresh")
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn upsert_learning_task_skips_recent_success_for_grounded_review_prompt_wrapper() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = LearningRepo::new(&db);
+        let episodes = EpisodesRepo::new(&db);
+
+        episodes
+            .insert(&Episode::new("chemistry", "PV = nRT", true))
+            .unwrap();
+
+        repo.upsert_learning_task(&LearningTask {
+            task_key: "chemistry::grounded::repeat".into(),
+            domain: "chemistry".into(),
+            expression:
+                "Grounded relation check: identify the concrete entities and relation for this chemistry claim: PV = nRT"
+                    .into(),
+            source_kind: "grounded_review".into(),
+            artifact_key: "artifact::chemistry::grounded".into(),
+            suite_name: "grounded::chemistry".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: Value::Null,
+        })
+        .unwrap();
+
+        assert!(repo
+            .learning_task("chemistry::grounded::repeat")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn pending_task_replay_cooldown_uses_canonical_seed_for_wrapped_transfer_prompts() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = LearningRepo::new(&db);
+        let episodes = EpisodesRepo::new(&db);
+
+        for problem in [
+            "cell membranes control diffusion",
+            "Restate this idea in different words: cell membranes control diffusion",
+            "Grounded relation check: identify the concrete entities and relation for this encyclopedia claim: cell membranes control diffusion",
+        ] {
+            episodes
+                .insert(&Episode::new("encyclopedia", problem, false))
+                .unwrap();
+        }
+
+        let task = LearningTask {
+            task_key: "encyclopedia::transfer::repeat".into(),
+            domain: "encyclopedia".into(),
+            expression:
+                "Apply the same idea to a fresh encyclopedia case: cell membranes control diffusion"
+                    .into(),
+            source_kind: "transfer_probe".into(),
+            artifact_key: "artifact::encyclopedia::transfer".into(),
+            suite_name: "transfer::encyclopedia".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: Value::Null,
+        };
+
+        assert!(repo.pending_task_replay_cooldown_hit(&task).unwrap());
+    }
+
+    #[test]
+    fn requeue_running_tasks_restores_pending_queue_after_restart() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = LearningRepo::new(&db);
+        repo.upsert_learning_task(&LearningTask {
+            task_key: "restart::running".into(),
+            domain: "chemistry".into(),
+            expression: "Explain when free energy predicts that a reaction will proceed".into(),
+            source_kind: "transfer_probe".into(),
+            artifact_key: "artifact::restart".into(),
+            suite_name: "restart".into(),
+            priority: 1.0,
+            heldout: true,
+            status: "running".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: Value::Null,
+        })
+        .unwrap();
+
+        let recovered = repo
+            .requeue_running_tasks(&json!({"reason": "test_boot_recovery"}))
+            .unwrap();
+        assert_eq!(recovered, 1);
+        let task = repo.learning_task("restart::running").unwrap().unwrap();
+        assert_eq!(task.status, "pending");
+        assert_eq!(task.last_result["reason"], "test_boot_recovery");
     }
 }

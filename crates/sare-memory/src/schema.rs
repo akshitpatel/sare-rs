@@ -16,7 +16,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SchemaVersion(pub u32);
 
-pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion(12);
+pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion(13);
 
 /// A learned solve episode. Each record is an append-only row in `episodes`.
 /// Replaces line N of `data/memory/episodes.jsonl`.
@@ -73,6 +73,7 @@ pub fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/v010_eval_runs.sql")),
             M::up(include_str!("migrations/v011_learned_transforms.sql")),
             M::up(include_str!("migrations/v012_value_heads.sql")),
+            M::up(include_str!("migrations/v013_generalization.sql")),
         ])
     })
 }
@@ -200,6 +201,10 @@ mod tests {
             "concepts",
             "corpus_progress",
             "self_model",
+            "abstractions",
+            "abstraction_evidence",
+            "transfer_opportunities",
+            "prediction_ledger",
         ];
         for t in tables {
             let exists: bool = db

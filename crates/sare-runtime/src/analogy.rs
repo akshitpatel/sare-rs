@@ -30,8 +30,15 @@
 //! ```
 
 use anyhow::Result;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+use crate::embeddings::EmbeddingsIndex;
+use crate::generalization::{
+    AbstractionKind, AbstractionRecord, TransferDistance, TransferOpportunity,
+};
+use crate::latent_memory::LatentMemory;
 
 // ── Structural Role Patterns ───────────────────────────────────────────────────
 
@@ -320,6 +327,120 @@ impl AnalogyEngine {
         }
     }
 
+    pub fn project_from_abstraction(
+        &self,
+        abstraction: &AbstractionRecord,
+        embeddings: &EmbeddingsIndex,
+        latent_memory: &LatentMemory,
+    ) -> Vec<TransferOpportunity> {
+        let Some(role) = abstraction_role(abstraction) else {
+            return Vec::new();
+        };
+        let query = abstraction_projection_query(abstraction, &role);
+        let semantic_hits = embeddings.query_cross_representation(&query, &abstraction.domain, 12);
+        let latent_hits = latent_memory.query(&abstraction.domain, &query, 12);
+        let mut candidate_domains: HashSet<String> = self
+            .state
+            .domain_transforms
+            .keys()
+            .cloned()
+            .filter(|domain| domain != &abstraction.domain)
+            .collect();
+        for hit in &semantic_hits {
+            if hit.domain != abstraction.domain {
+                candidate_domains.insert(hit.domain.clone());
+            }
+        }
+        for proto in &latent_hits {
+            if proto.domain != abstraction.domain {
+                candidate_domains.insert(proto.domain.clone());
+            }
+        }
+
+        let mut opportunities = Vec::new();
+        for target_domain in candidate_domains {
+            let distance = transfer_distance(&abstraction.domain, &target_domain);
+            let structural =
+                structural_projection_score(self, &abstraction.domain, &target_domain, &role);
+            let embedding = semantic_hits
+                .iter()
+                .filter(|hit| hit.domain == target_domain)
+                .map(|hit| (hit.score * 0.6) + (hit.transfer_value.min(1.0) * 0.4))
+                .fold(0.0, f64::max)
+                .min(1.0);
+            let latent = latent_hits
+                .iter()
+                .filter(|proto| proto.domain == target_domain)
+                .map(|proto| proto.transfer_value.min(1.0))
+                .fold(0.0, f64::max);
+            let distance_bonus = match distance {
+                TransferDistance::Near => 0.10,
+                TransferDistance::Mid => 0.07,
+                TransferDistance::Far => 0.04,
+            };
+            let target_representation = best_target_representation(
+                abstraction,
+                &target_domain,
+                &semantic_hits,
+                &latent_hits,
+            );
+            let grounded_bonus = if abstraction.representation_family != "symbolic"
+                || target_representation != "symbolic"
+            {
+                0.10
+            } else {
+                0.0
+            };
+            let confidence = ((structural * 0.35)
+                + (embedding * 0.25)
+                + (latent * 0.20)
+                + distance_bonus
+                + grounded_bonus)
+                .min(1.0);
+            if confidence < 0.24 {
+                continue;
+            }
+
+            let generated_from = generated_from_label(structural, embedding, latent);
+            let opportunity_id = format!(
+                "transfer_opportunity::{}::{}::{:?}",
+                abstraction.id, target_domain, distance
+            )
+            .replace("TransferDistance::", "")
+            .to_ascii_lowercase();
+            opportunities.push(TransferOpportunity {
+                id: opportunity_id,
+                abstraction_id: abstraction.id.clone(),
+                source_domain: abstraction.domain.clone(),
+                target_domain: target_domain.clone(),
+                target_representation_family: target_representation,
+                mapping: serde_json::json!({
+                    "source_role": role,
+                    "structural_score": structural,
+                    "embedding_score": embedding,
+                    "latent_score": latent,
+                    "source_representation_family": abstraction.representation_family,
+                }),
+                expected_invariants: abstraction.invariants.clone(),
+                distance,
+                confidence,
+                status: "pending".into(),
+                generated_from,
+                created_at: Utc::now().to_rfc3339(),
+                last_attempt_at: None,
+            });
+        }
+
+        opportunities.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.target_domain.cmp(&b.target_domain))
+        });
+        opportunities.truncate(6);
+        opportunities
+    }
+
     // ── Test & promote ────────────────────────────────────────────────────────
 
     /// Record results for a hypothesis by key. Updates status + confidence.
@@ -416,9 +537,215 @@ impl AnalogyEngine {
     }
 }
 
+fn abstraction_role(abstraction: &AbstractionRecord) -> Option<String> {
+    abstraction
+        .structural_role
+        .clone()
+        .or_else(|| {
+            abstraction
+                .payload
+                .get("transform_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(classify_role)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            abstraction
+                .payload
+                .get("predicate")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            abstraction
+                .payload
+                .get("answer")
+                .and_then(|value| value.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            Some(
+                match abstraction.kind {
+                    AbstractionKind::RewriteRule => "rewrite_rule",
+                    AbstractionKind::ProcedureSchema => "procedure",
+                    AbstractionKind::CausalSchema => "causal",
+                    AbstractionKind::RelationFrame => "relation",
+                    AbstractionKind::ConceptSchema => "concept",
+                }
+                .to_string(),
+            )
+        })
+}
+
+fn abstraction_projection_query(abstraction: &AbstractionRecord, role: &str) -> String {
+    let mut parts = vec![
+        abstraction.domain.clone(),
+        abstraction.description.clone(),
+        role.to_string(),
+        format!("{:?}", abstraction.kind).to_ascii_lowercase(),
+    ];
+    if let Some(answer_kind) = abstraction
+        .payload
+        .get("answer")
+        .and_then(|value| value.get("kind"))
+        .and_then(serde_json::Value::as_str)
+    {
+        parts.push(answer_kind.to_string());
+    }
+    if let Some(predicate) = abstraction
+        .payload
+        .get("predicate")
+        .and_then(serde_json::Value::as_str)
+    {
+        parts.push(predicate.to_string());
+    }
+    if let Some(terms) = abstraction
+        .payload
+        .get("answer")
+        .and_then(|value| value.get("evidence_terms"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for term in terms.iter().take(4).filter_map(serde_json::Value::as_str) {
+            parts.push(term.to_string());
+        }
+    }
+    let canonical = abstraction
+        .canonical_form
+        .chars()
+        .take(180)
+        .collect::<String>();
+    if !canonical.is_empty() {
+        parts.push(canonical);
+    }
+    parts.join(" ")
+}
+
+fn structural_projection_score(
+    engine: &AnalogyEngine,
+    source_domain: &str,
+    target_domain: &str,
+    role: &str,
+) -> f64 {
+    let hypothesis_score = engine
+        .state
+        .hypotheses
+        .values()
+        .filter(|hyp| {
+            hyp.source_domain == source_domain
+                && hyp.target_domain == target_domain
+                && hyp.source_role == role
+        })
+        .map(|hyp| hyp.confidence)
+        .fold(0.0, f64::max);
+    if hypothesis_score > 0.0 {
+        return hypothesis_score.min(1.0);
+    }
+    let target_has_role = engine
+        .state
+        .domain_roles
+        .get(target_domain)
+        .map(|roles| roles.contains(role))
+        .unwrap_or(false);
+    if target_has_role {
+        0.15
+    } else {
+        0.55
+    }
+}
+
+fn best_target_representation(
+    abstraction: &AbstractionRecord,
+    target_domain: &str,
+    semantic_hits: &[crate::embeddings::SemanticMatch],
+    latent_hits: &[crate::latent_memory::LatentPrototype],
+) -> String {
+    semantic_hits
+        .iter()
+        .filter(|hit| hit.domain == target_domain)
+        .max_by(|a, b| {
+            a.score
+                .partial_cmp(&b.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|hit| hit.representation_family.clone())
+        .or_else(|| {
+            latent_hits
+                .iter()
+                .filter(|proto| proto.domain == target_domain)
+                .max_by(|a, b| {
+                    a.transfer_value
+                        .partial_cmp(&b.transfer_value)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|proto| proto.representation_family.clone())
+        })
+        .unwrap_or_else(|| {
+            if transfer_distance(&abstraction.domain, target_domain) == TransferDistance::Near {
+                abstraction.representation_family.clone()
+            } else if domain_family(target_domain) == "symbolic" {
+                "symbolic".into()
+            } else {
+                "grounded".into()
+            }
+        })
+}
+
+fn generated_from_label(structural: f64, embedding: f64, latent: f64) -> String {
+    let contributors =
+        usize::from(structural > 0.0) + usize::from(embedding > 0.0) + usize::from(latent > 0.0);
+    match contributors {
+        0 | 1 => {
+            if structural > 0.0 {
+                "analogy".into()
+            } else if embedding > 0.0 {
+                "semantic_family".into()
+            } else {
+                "latent_memory".into()
+            }
+        }
+        _ => "mixed".into(),
+    }
+}
+
+fn transfer_distance(source_domain: &str, target_domain: &str) -> TransferDistance {
+    if domain_family(source_domain) == domain_family(target_domain) {
+        TransferDistance::Near
+    } else if matches!(
+        (domain_family(source_domain), domain_family(target_domain)),
+        ("scientific", "grounded")
+            | ("grounded", "scientific")
+            | ("technical", "grounded")
+            | ("grounded", "technical")
+            | ("scientific", "technical")
+            | ("technical", "scientific")
+    ) {
+        TransferDistance::Mid
+    } else {
+        TransferDistance::Far
+    }
+}
+
+fn domain_family(domain: &str) -> &'static str {
+    match domain {
+        "mathematics" | "arithmetic" | "algebra" | "logic" | "calculus" | "set_theory" => {
+            "symbolic"
+        }
+        "physics" | "chemistry" | "biology" => "scientific",
+        "code" | "technology" => "technical",
+        "knowledge" | "encyclopedia" | "word_problems" => "grounded",
+        _ => "general",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sare_memory::{
+        AbstractionKind, AbstractionOrigin, AbstractionRecord, AbstractionStatus, ArtifactRecord,
+        Db, LearningRepo,
+    };
+    use serde_json::json;
 
     #[test]
     fn classify_role_identifies_identity_transforms() {
@@ -544,7 +871,6 @@ mod tests {
 
     #[test]
     fn persist_and_load_roundtrip() {
-        use sare_memory::Db;
         let db = Db::open_in_memory().unwrap();
         let mut eng = AnalogyEngine::new();
         eng.observe("algebra", &["add_zero_elim".to_string()], true);
@@ -553,5 +879,137 @@ mod tests {
         let loaded = AnalogyEngine::load(&db).unwrap().unwrap();
         assert_eq!(loaded.state.observations, 1);
         assert!(loaded.state.domain_transforms["algebra"].contains("add_zero_elim"));
+    }
+
+    #[test]
+    fn project_from_abstraction_emits_transfer_opportunity() {
+        let db = Db::open_in_memory().unwrap();
+        LearningRepo::new(&db)
+            .upsert_artifact(&ArtifactRecord {
+                artifact_key: "artifact::technology::pipeline".into(),
+                domain: "technology".into(),
+                source_kind: "book".into(),
+                source_locator: "memory".into(),
+                title: "Throughput pipeline".into(),
+                verified: true,
+                priority_boost: 1.0,
+                reused_in_solving: 2,
+                heldout_target_wins: 1,
+                heldout_target_tests: 2,
+                free_solve_gain: 0.4,
+                payload: json!({
+                    "expression": "A request pipeline trades latency for throughput when batching is enabled"
+                }),
+            })
+            .unwrap();
+
+        let mut eng = AnalogyEngine::new();
+        eng.observe("algebra", &["add_zero_elim".to_string()], true);
+        eng.observe("technology", &["queue_backpressure".to_string()], true);
+        eng.generate_hypotheses();
+
+        let mut embeddings = EmbeddingsIndex::load(&db).unwrap();
+        let _ = embeddings.rebuild_from_memory(&db, 128).unwrap();
+        let latent = LatentMemory::rebuild_from_memory(&db, 128).unwrap();
+        let abstraction = AbstractionRecord {
+            id: "abstraction::algebra::identity".into(),
+            kind: AbstractionKind::RewriteRule,
+            status: AbstractionStatus::EvalVerified,
+            origin: AbstractionOrigin::RuleInduction,
+            canonical_form: "x + 0 => x".into(),
+            description: "additive identity".into(),
+            domain: "algebra".into(),
+            source_domains: vec!["algebra".into()],
+            representation_family: "symbolic".into(),
+            structural_role: Some("identity".into()),
+            prerequisites: vec![],
+            invariants: vec!["value_preserved".into()],
+            support_count: 3,
+            eval_pass_rate: 1.0,
+            transfer_pass_rate: 0.0,
+            retention_pass_rate: 0.0,
+            confidence: 0.8,
+            novelty: 0.5,
+            reuse_count: 0,
+            failure_count: 0,
+            last_verified_at: None,
+            last_transfer_at: None,
+            last_used_at: None,
+            payload: json!({"transform_id": "add_zero_elim"}),
+        };
+
+        let projected = eng.project_from_abstraction(&abstraction, &embeddings, &latent);
+        assert!(
+            projected.iter().any(|op| op.target_domain == "technology"),
+            "expected technology transfer opportunity, got {projected:#?}"
+        );
+        assert!(projected.iter().all(|op| op.confidence > 0.0));
+    }
+
+    #[test]
+    fn grounded_abstraction_without_explicit_structural_role_still_projects() {
+        let db = Db::open_in_memory().unwrap();
+        LearningRepo::new(&db)
+            .upsert_artifact(&ArtifactRecord {
+                artifact_key: "artifact::technology::cache".into(),
+                domain: "technology".into(),
+                source_kind: "book".into(),
+                source_locator: "memory".into(),
+                title: "Cache warmup".into(),
+                verified: true,
+                priority_boost: 1.0,
+                reused_in_solving: 2,
+                heldout_target_wins: 1,
+                heldout_target_tests: 2,
+                free_solve_gain: 0.4,
+                payload: json!({
+                    "expression": "A cache warms slowly after deploy and misses stay high until hot keys are reloaded"
+                }),
+            })
+            .unwrap();
+
+        let eng = AnalogyEngine::new();
+        let mut embeddings = EmbeddingsIndex::load(&db).unwrap();
+        let _ = embeddings.rebuild_from_memory(&db, 128).unwrap();
+        let latent = LatentMemory::rebuild_from_memory(&db, 128).unwrap();
+        let abstraction = AbstractionRecord {
+            id: "abstraction::chemistry::causal".into(),
+            kind: AbstractionKind::CausalSchema,
+            status: AbstractionStatus::EvalVerified,
+            origin: AbstractionOrigin::GroundedSolver,
+            canonical_form: "causal::pressure change leads to concentration change".into(),
+            description: "verified grounded causal schema".into(),
+            domain: "chemistry".into(),
+            source_domains: vec!["chemistry".into()],
+            representation_family: "causal".into(),
+            structural_role: None,
+            prerequisites: vec![],
+            invariants: vec!["cause_effect".into()],
+            support_count: 3,
+            eval_pass_rate: 0.85,
+            transfer_pass_rate: 0.0,
+            retention_pass_rate: 0.0,
+            confidence: 0.8,
+            novelty: 0.5,
+            reuse_count: 0,
+            failure_count: 0,
+            last_verified_at: None,
+            last_transfer_at: None,
+            last_used_at: None,
+            payload: json!({
+                "answer": {
+                    "verified": true,
+                    "kind": "causal",
+                    "evidence_terms": ["pressure", "change", "effect"]
+                }
+            }),
+        };
+
+        let projected = eng.project_from_abstraction(&abstraction, &embeddings, &latent);
+        assert!(
+            !projected.is_empty(),
+            "expected projected opportunities for grounded abstraction without explicit role"
+        );
+        assert!(projected.iter().any(|op| op.target_domain == "technology"));
     }
 }

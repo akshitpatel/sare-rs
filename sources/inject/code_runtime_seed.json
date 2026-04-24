@@ -1,0 +1,27 @@
+[
+  {
+    "domain": "technology",
+    "problem": "A cache key ignores user_id and only uses the route path. Explain the bug this creates and the stabilizing fix.",
+    "solution": "Different users can read each other's cached responses because the cache conflates distinct requests. The fix is to include every correctness-relevant dimension, including user_id, in the cache key."
+  },
+  {
+    "domain": "technology",
+    "problem": "A worker retries every error, including validation failures caused by bad input. Explain the bottleneck, tradeoff, and correct policy.",
+    "solution": "Retries waste capacity on requests that can never succeed and increase queue pressure. The correct policy retries only transient failures and immediately rejects deterministic validation failures."
+  },
+  {
+    "domain": "technology",
+    "problem": "A database reader sends every request to a replica even when replication lag spikes during write bursts. Explain the failure mode and the safe fallback.",
+    "solution": "Lagged replicas return stale reads and violate freshness expectations under bursty writes. The safe fallback routes freshness-sensitive reads to the primary until lag returns below threshold."
+  },
+  {
+    "domain": "technology",
+    "problem": "A rate limiter uses one global token bucket for all tenants. Explain why this is unstable and what partitioning principle fixes it.",
+    "solution": "One noisy tenant can consume the shared budget and starve unrelated tenants. The fix is to partition budgets by tenant or scope so isolation is preserved."
+  },
+  {
+    "domain": "technology",
+    "problem": "A background job updates shared state without a version check while multiple workers run concurrently. Explain the race and the standard safeguard.",
+    "solution": "Concurrent workers can overwrite each other's changes and lose updates because writes are not conditioned on the observed version. The standard safeguard is optimistic concurrency with version checks or compare-and-swap."
+  }
+]

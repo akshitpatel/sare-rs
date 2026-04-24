@@ -1,7 +1,15 @@
 use anyhow::Result;
 use sare_memory::{Db, Fact, WorldModelRepo};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
+
+use crate::generalization::{
+    AbstractionEvidence, AbstractionKind, AbstractionOrigin, ProposedAbstraction,
+};
 
 fn transitive_predicates() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -24,13 +32,13 @@ pub struct CompositeRule {
     pub base_confidence: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InferenceTrace {
     pub rule: String,
     pub premises: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InferredFact {
     pub subject: String,
     pub predicate: String,
@@ -39,7 +47,7 @@ pub struct InferredFact {
     pub trace: InferenceTrace,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct InferredGroundingContext {
     pub facts: Vec<InferredFact>,
 }
@@ -94,6 +102,62 @@ impl FactInference {
     ) -> Result<InferredGroundingContext> {
         let facts = WorldModelRepo::new(db).facts_by_domain(domain)?;
         Ok(Self::infer_from_facts(&facts, domain, query, limit))
+    }
+
+    pub fn stable_trace_id(trace: &InferenceTrace) -> String {
+        let mut hasher = DefaultHasher::new();
+        trace.rule.hash(&mut hasher);
+        for premise in &trace.premises {
+            premise.hash(&mut hasher);
+        }
+        format!("inference::{:016x}", hasher.finish())
+    }
+
+    pub fn abstraction_candidates(
+        domain: &str,
+        inferred_facts: &[InferredFact],
+    ) -> Vec<ProposedAbstraction> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for fact in inferred_facts {
+            let canonical = format!("{} {} {}", fact.subject, fact.predicate, fact.value);
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            out.push(ProposedAbstraction {
+                kind: AbstractionKind::RelationFrame,
+                origin: AbstractionOrigin::FactInference,
+                canonical_form: canonical.clone(),
+                description: format!("inference schema: {canonical}"),
+                domain: domain.to_string(),
+                representation_family: "grounded".into(),
+                structural_role: Some(fact.predicate.clone()),
+                prerequisites: vec![fact.predicate.clone()],
+                invariants: vec![fact.trace.rule.clone()],
+                evidence: vec![AbstractionEvidence {
+                    abstraction_id: String::new(),
+                    evidence_kind: "inferred_fact".into(),
+                    domain: domain.to_string(),
+                    episode_uuid: None,
+                    task_key: Some(canonical.clone()),
+                    artifact_key: None,
+                    support_weight: fact.confidence,
+                    metadata: json!({
+                        "trace_id": Self::stable_trace_id(&fact.trace),
+                        "trace": &fact.trace,
+                    }),
+                }],
+                payload: json!({
+                    "subject": &fact.subject,
+                    "predicate": &fact.predicate,
+                    "value": &fact.value,
+                    "confidence": fact.confidence,
+                    "trace_id": Self::stable_trace_id(&fact.trace),
+                    "trace": &fact.trace,
+                }),
+            });
+        }
+        out
     }
 
     fn infer_from_facts(

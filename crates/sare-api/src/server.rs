@@ -16,6 +16,7 @@ use crate::routes::{
 use crate::state::ApiState;
 use anyhow::Result;
 use axum::{
+    routing::get_service,
     routing::{get, post},
     Router,
 };
@@ -23,6 +24,7 @@ use sare_memory::Db;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
 #[derive(Debug, Clone)]
@@ -34,8 +36,13 @@ pub struct ServeConfig {
 /// Build the axum router with the given state. Exposed so tests can invoke
 /// routes directly without binding a socket.
 pub fn router(state: ApiState) -> Router {
+    let dashboard_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dashboard/dist");
     Router::new()
         .route("/", get(index))
+        .nest_service(
+            "/assets",
+            get_service(ServeDir::new(dashboard_dist.join("assets"))),
+        )
         .route("/api/health", get(health))
         .route("/api/world", get(world))
         .route("/api/chat/ask", post(chat_ask))

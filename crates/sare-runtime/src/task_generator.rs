@@ -1,18 +1,21 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use anyhow::Result;
 use sare_ingest::{variants_for, WorldModelDelta};
 use sare_memory::{
-    ConceptFormationRepo, ConceptRule, Db, EpisodesRepo, LearningRepo, LearningTask, WorldModelRepo,
+    AbstractionKind, AbstractionRepo, AbstractionStatus, ConceptFormationRepo, ConceptRule, Db,
+    EpisodesRepo, LearningRepo, LearningTask, TransferDistance, WorldModelRepo,
 };
 use serde_json::json;
 
+use crate::analogy::AnalogyEngine;
 use crate::embeddings::EmbeddingsIndex;
 use crate::hypothesis_engine::{HypothesisEngine, HypothesisProbeKind};
 use crate::latent_memory::LatentMemory;
 use crate::self_model::SelfModelSnapshot;
+use crate::text_hygiene::{compact_artifact_probe_text, compact_grounded_claim};
 
 /// InternalTaskGenerator handles the active "push" of learning tasks derived
 /// from the system's own cognitive state.
@@ -538,6 +541,7 @@ impl InternalTaskGenerator {
         surprise_spawn_count: usize,
     ) -> Result<usize> {
         let mut total = self.generate_from_candidate_verification(db)?;
+        total += self.generate_from_transfer_opportunities(db, surprise_spawn_count.max(2))?;
 
         if !wm_delta.contradictions_found.is_empty() {
             for domain in affected_domains(self_model, wm_delta) {
@@ -603,6 +607,223 @@ impl InternalTaskGenerator {
         total += self.generate_from_latent_memory(db, self_model, surprise_spawn_count)?;
 
         Ok(total)
+    }
+
+    pub fn generate_from_transfer_opportunities(
+        &self,
+        db: &Db,
+        spawn_count: usize,
+    ) -> Result<usize> {
+        if spawn_count == 0 {
+            return Ok(0);
+        }
+        let abstraction_repo = AbstractionRepo::new(db);
+        let abstractions = abstraction_repo.by_status(AbstractionStatus::EvalVerified, 64)?;
+
+        let analogy = AnalogyEngine::load_or_default(db)?;
+        let embeddings = EmbeddingsIndex::load_ready(db, 2_000)?;
+        let latent = LatentMemory::load(db)
+            .ok()
+            .filter(|memory| !memory.prototypes.is_empty())
+            .unwrap_or_else(|| LatentMemory::rebuild_from_memory(db, 2_000).unwrap_or_default());
+
+        let mut projected = 0usize;
+        for abstraction in abstractions
+            .iter()
+            .take(spawn_count.saturating_mul(4).max(8))
+        {
+            let opportunities = analogy.project_from_abstraction(abstraction, &embeddings, &latent);
+            if opportunities.is_empty() {
+                continue;
+            }
+            let mut projected_any = false;
+            for opportunity in opportunities.into_iter().take(3) {
+                abstraction_repo.upsert_transfer(&opportunity)?;
+                projected += 1;
+                projected_any = true;
+            }
+            if projected_any {
+                let mut updated = abstraction.clone();
+                if updated.status == AbstractionStatus::EvalVerified {
+                    updated.status = AbstractionStatus::TransferQueued;
+                    abstraction_repo.upsert(&updated)?;
+                }
+            }
+        }
+
+        let repo = LearningRepo::new(db);
+        let available_budget =
+            remaining_generation_budget(&repo, "transfer_probe", MAX_PENDING_TRANSFER)
+                .min(spawn_count.saturating_mul(2).max(2));
+        if available_budget == 0 {
+            return Ok(0);
+        }
+        let pending_ops = abstraction_repo.pending_transfer(96)?;
+        let pending_transfer_tasks = repo.pending_tasks_by_source("transfer_probe", 512)?;
+        let mut per_abstraction = HashMap::<String, usize>::new();
+        let mut per_abstraction_distance = HashMap::<(String, String), usize>::new();
+        let mut per_target_domain = HashMap::<String, usize>::new();
+        let mut per_distance = HashMap::<String, usize>::new();
+        let mut per_domain_pair = HashMap::<String, usize>::new();
+        let mut abstraction_target_pairs = HashSet::<String>::new();
+        let mut existing_expressions = HashSet::<String>::new();
+        for task in &pending_transfer_tasks {
+            if let Some(artifact_key) = task.artifact_key.strip_prefix("abstraction_transfer::") {
+                let mut parts = artifact_key.rsplitn(3, "::");
+                let distance = parts.next();
+                let target_domain = parts.next();
+                let abstraction_id = parts.next();
+                if let (Some(target_domain), Some(abstraction_id)) = (target_domain, abstraction_id)
+                {
+                    *per_abstraction
+                        .entry(abstraction_id.to_string())
+                        .or_default() += 1;
+                    *per_target_domain
+                        .entry(target_domain.to_string())
+                        .or_default() += 1;
+                    if let Some(distance) = distance {
+                        *per_distance.entry(distance.to_string()).or_default() += 1;
+                        *per_abstraction_distance
+                            .entry((abstraction_id.to_string(), distance.to_string()))
+                            .or_default() += 1;
+                    }
+                    abstraction_target_pairs.insert(format!("{abstraction_id}::{target_domain}"));
+                }
+            }
+            if let (Some(source_domain), Some(target_domain)) = (
+                task.last_result
+                    .get("source_domain")
+                    .and_then(|v| v.as_str()),
+                task.last_result
+                    .get("target_domain")
+                    .and_then(|v| v.as_str()),
+            ) {
+                *per_domain_pair
+                    .entry(format!("{source_domain}::{target_domain}"))
+                    .or_default() += 1;
+            }
+            existing_expressions.insert(format!("{}::{}", task.domain, task.expression));
+        }
+
+        let mut pending_ops = pending_ops;
+        pending_ops.sort_by(|a, b| {
+            transfer_distance_priority(&b.distance)
+                .cmp(&transfer_distance_priority(&a.distance))
+                .then_with(|| {
+                    a.target_domain
+                        .cmp(&b.target_domain)
+                        .then_with(|| a.abstraction_id.cmp(&b.abstraction_id))
+                })
+                .then_with(|| {
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let mut created = 0usize;
+        let mut emitted = Vec::new();
+        for opportunity in pending_ops {
+            if created >= available_budget {
+                break;
+            }
+            if per_abstraction
+                .get(&opportunity.abstraction_id)
+                .copied()
+                .unwrap_or(0)
+                >= 2
+            {
+                continue;
+            }
+            let distance_key = transfer_distance_label(&opportunity.distance).to_string();
+            if per_abstraction_distance
+                .get(&(opportunity.abstraction_id.clone(), distance_key.clone()))
+                .copied()
+                .unwrap_or(0)
+                >= 1
+            {
+                continue;
+            }
+            if per_target_domain
+                .get(&opportunity.target_domain)
+                .copied()
+                .unwrap_or(0)
+                >= MAX_PENDING_GENERALIZATION_PER_DOMAIN
+            {
+                continue;
+            }
+            let domain_pair_key = format!(
+                "{}::{}",
+                opportunity.source_domain, opportunity.target_domain
+            );
+            if per_domain_pair.get(&domain_pair_key).copied().unwrap_or(0) >= 1 {
+                continue;
+            }
+            if transfer_distance_saturated(&per_distance, &opportunity.distance) {
+                continue;
+            }
+            let abstraction_target_key = format!(
+                "{}::{}",
+                opportunity.abstraction_id, opportunity.target_domain
+            );
+            if abstraction_target_pairs.contains(&abstraction_target_key) {
+                continue;
+            }
+            if !can_queue_source_domain_task(
+                &repo,
+                "transfer_probe",
+                &opportunity.target_domain,
+                MAX_PENDING_GENERALIZATION_PER_DOMAIN,
+            )? {
+                continue;
+            }
+            let Some(abstraction) = abstraction_repo.get(&opportunity.abstraction_id)? else {
+                continue;
+            };
+            let Some(task) = build_abstraction_transfer_task(
+                db,
+                &existing_expressions,
+                &abstraction,
+                &opportunity,
+            )?
+            else {
+                continue;
+            };
+            repo.upsert_learning_task(&task)?;
+            existing_expressions.insert(format!("{}::{}", task.domain, task.expression));
+            *per_abstraction
+                .entry(opportunity.abstraction_id.clone())
+                .or_default() += 1;
+            *per_target_domain
+                .entry(opportunity.target_domain.clone())
+                .or_default() += 1;
+            *per_distance.entry(distance_key.clone()).or_default() += 1;
+            *per_abstraction_distance
+                .entry((opportunity.abstraction_id.clone(), distance_key))
+                .or_default() += 1;
+            *per_domain_pair.entry(domain_pair_key).or_default() += 1;
+            abstraction_target_pairs.insert(abstraction_target_key);
+            emitted.push(json!({
+                "abstraction_id": opportunity.abstraction_id,
+                "target_domain": opportunity.target_domain,
+                "distance": format!("{:?}", opportunity.distance).to_ascii_lowercase(),
+                "task_key": task.task_key,
+            }));
+            created += 1;
+        }
+
+        if projected > 0 || created > 0 {
+            repo.save_snapshot(
+                "transfer_opportunity_generation",
+                &json!({
+                    "projected": projected,
+                    "created": created,
+                    "items": emitted,
+                }),
+            )?;
+        }
+
+        Ok(created)
     }
 
     fn generate_from_hypotheses(
@@ -815,12 +1036,14 @@ impl InternalTaskGenerator {
                     if !mirrored && belief.evidence_against == 0 && belief.confidence >= 0.62 {
                         continue;
                     }
-                    let expression = belief_probe_expression(
+                    let Some(expression) = belief_probe_expression(
                         domain,
                         &belief.subject,
                         &belief.predicate,
                         &belief.value,
-                    );
+                    ) else {
+                        continue;
+                    };
                     repo.upsert_learning_task(&LearningTask {
                         task_key: format!(
                             "world-model::belief::{}::{}",
@@ -868,8 +1091,11 @@ impl InternalTaskGenerator {
                     if grounded_created >= grounded_budget || gap.unsupported_facts <= 0 {
                         break;
                     }
-                    let expression =
-                        fact_probe_expression(domain, &fact.subject, &fact.predicate, &fact.value);
+                    let Some(expression) =
+                        fact_probe_expression(domain, &fact.subject, &fact.predicate, &fact.value)
+                    else {
+                        continue;
+                    };
                     repo.upsert_learning_task(&LearningTask {
                         task_key: format!(
                             "world-model::fact::{}::{}",
@@ -918,7 +1144,11 @@ impl InternalTaskGenerator {
                     if link.confidence >= 0.8 && link.evidence_count >= 3 {
                         continue;
                     }
-                    let expression = causal_probe_expression(domain, &link.cause, &link.effect);
+                    let Some(expression) =
+                        causal_probe_expression(domain, &link.cause, &link.effect)
+                    else {
+                        continue;
+                    };
                     repo.upsert_learning_task(&LearningTask {
                         task_key: format!(
                             "world-model::causal::{}::{}",
@@ -1084,11 +1314,7 @@ impl InternalTaskGenerator {
             return Ok(0);
         }
 
-        let mut embeddings = EmbeddingsIndex::load(db)?;
-        if embeddings.is_empty() {
-            let _ = embeddings.rebuild_from_memory(db, 2_000)?;
-            let _ = embeddings.save(db);
-        }
+        let embeddings = EmbeddingsIndex::load_ready(db, 2_000)?;
         let repo = LearningRepo::new(db);
         let available_budget =
             remaining_generation_budget(&repo, "transfer_probe", MAX_PENDING_TRANSFER)
@@ -1669,19 +1895,25 @@ impl InternalTaskGenerator {
             )? {
                 continue;
             }
-            let subject = item
+            let Some(subject) = item
                 .get("subject")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("subject");
-            let explanation = item
+                .and_then(compact_grounded_claim)
+            else {
+                continue;
+            };
+            let Some(explanation) = item
                 .get("explanation")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("explanation");
+                .and_then(compact_grounded_claim)
+            else {
+                continue;
+            };
             repo.upsert_learning_task(&LearningTask {
                 task_key: format!(
                     "explanation-followup::{}::{}",
-                    stable_token(subject),
-                    stable_token(explanation)
+                    stable_token(&subject),
+                    stable_token(&explanation)
                 ),
                 domain: domain.into(),
                 expression: grounded_causal_check_prompt(
@@ -1691,8 +1923,8 @@ impl InternalTaskGenerator {
                 source_kind: "grounded_review".into(),
                 artifact_key: format!(
                     "explanation_followup::{}::{}",
-                    stable_token(subject),
-                    stable_token(explanation)
+                    stable_token(&subject),
+                    stable_token(&explanation)
                 ),
                 suite_name: "explanation_followup".into(),
                 priority: 2.15,
@@ -1814,11 +2046,7 @@ impl InternalTaskGenerator {
         if remaining_budget == 0 {
             return Ok(0);
         }
-        let mut embeddings = EmbeddingsIndex::load(db)?;
-        if embeddings.is_empty() {
-            let _ = embeddings.rebuild_from_memory(db, 2_000)?;
-            let _ = embeddings.save(db);
-        }
+        let embeddings = EmbeddingsIndex::load_ready(db, 2_000)?;
         let query = format!("{} {}", concept.domain, concept.transform_chain.join(" "));
         let mut semantic_domains = Vec::new();
         for hit in embeddings.query_hybrid(&query, &concept.domain, 24, true) {
@@ -1906,11 +2134,7 @@ impl InternalTaskGenerator {
         if spawn_count == 0 {
             return Ok(0);
         }
-        let mut embeddings = EmbeddingsIndex::load(db)?;
-        if embeddings.is_empty() {
-            let _ = embeddings.rebuild_from_memory(db, 2_000)?;
-            let _ = embeddings.save(db);
-        }
+        let embeddings = EmbeddingsIndex::load_ready(db, 2_000)?;
         let repo = LearningRepo::new(db);
         let available_budget =
             remaining_generation_budget(&repo, "transfer_probe", MAX_PENDING_TRANSFER)
@@ -2149,6 +2373,101 @@ fn append_seed_variants(seeds: &mut Vec<ExpressionSeed>, domain: &str, expr: &st
             break;
         }
     }
+}
+
+fn build_abstraction_transfer_task(
+    db: &Db,
+    existing_expressions: &HashSet<String>,
+    abstraction: &sare_memory::AbstractionRecord,
+    opportunity: &sare_memory::TransferOpportunity,
+) -> Result<Option<LearningTask>> {
+    let seeds = candidate_expressions_for_domain(db, &opportunity.target_domain, 6)?;
+    for seed in seeds {
+        let base =
+            canonical_followup_seed(&seed.expression).unwrap_or_else(|| seed.expression.clone());
+        let Some(expression) = abstraction_transfer_prompt(abstraction, opportunity, &base) else {
+            continue;
+        };
+        let dedupe_key = format!("{}::{}", opportunity.target_domain, expression);
+        if existing_expressions.contains(&dedupe_key) {
+            continue;
+        }
+        return Ok(Some(LearningTask {
+            task_key: format!(
+                "abstraction-transfer::{}::{}::{}",
+                opportunity.id,
+                opportunity.target_domain,
+                stable_token(&expression)
+            ),
+            domain: opportunity.target_domain.clone(),
+            expression: expression.clone(),
+            source_kind: "transfer_probe".into(),
+            artifact_key: format!(
+                "abstraction_transfer::{}::{}::{}",
+                opportunity.abstraction_id,
+                opportunity.target_domain,
+                transfer_distance_label(&opportunity.distance)
+            ),
+            suite_name: format!(
+                "abstraction_transfer::{}::{}",
+                opportunity.source_domain, opportunity.target_domain
+            ),
+            priority: 2.5 + opportunity.confidence.min(1.0),
+            heldout: true,
+            status: "pending".into(),
+            attempts: 0,
+            successes: 0,
+            last_result: json!({
+                "generator_kind": "abstraction_transfer",
+                "abstraction_id": opportunity.abstraction_id,
+                "transfer_opportunity_id": opportunity.id,
+                "source_domain": opportunity.source_domain,
+                "target_domain": opportunity.target_domain,
+                "source_domain_family": domain_family(&opportunity.source_domain),
+                "target_domain_family": domain_family(&opportunity.target_domain),
+                "target_representation_family": opportunity.target_representation_family,
+                "distance": transfer_distance_label(&opportunity.distance),
+                "generalization_target": base,
+                "mutation_family": "abstraction_transfer",
+                "abstraction_kind": format!("{:?}", abstraction.kind),
+            }),
+        }));
+    }
+    Ok(None)
+}
+
+fn abstraction_transfer_prompt(
+    abstraction: &sare_memory::AbstractionRecord,
+    opportunity: &sare_memory::TransferOpportunity,
+    base_expression: &str,
+) -> Option<String> {
+    if base_expression.trim().is_empty() {
+        return None;
+    }
+    let target_domain = &opportunity.target_domain;
+    let base = base_expression.trim();
+    let prompt = match abstraction.kind {
+        AbstractionKind::RewriteRule => {
+            if domain_family(target_domain) == "symbolic"
+                || opportunity.target_representation_family == "symbolic"
+            {
+                base.to_string()
+            } else {
+                grounded_relation_check_prompt(target_domain, base)
+            }
+        }
+        AbstractionKind::ProcedureSchema => grounded_procedure_check_prompt(target_domain, base),
+        AbstractionKind::CausalSchema => grounded_causal_check_prompt(target_domain, base),
+        AbstractionKind::RelationFrame => grounded_relation_check_prompt(target_domain, base),
+        AbstractionKind::ConceptSchema => {
+            if opportunity.distance == TransferDistance::Far {
+                grounded_concrete_case_prompt(target_domain, base)
+            } else {
+                grounded_relation_check_prompt(target_domain, base)
+            }
+        }
+    };
+    Some(prompt)
 }
 
 fn distribution_shift_variants(db: &Db, domain: &str, expr: &str) -> Vec<FollowupVariant> {
@@ -2393,6 +2712,36 @@ fn domain_family(domain: &str) -> &'static str {
     }
 }
 
+fn transfer_distance_label(distance: &TransferDistance) -> &'static str {
+    match distance {
+        TransferDistance::Near => "near",
+        TransferDistance::Mid => "mid",
+        TransferDistance::Far => "far",
+    }
+}
+
+fn transfer_distance_priority(distance: &TransferDistance) -> usize {
+    match distance {
+        TransferDistance::Far => 3,
+        TransferDistance::Mid => 2,
+        TransferDistance::Near => 1,
+    }
+}
+
+fn transfer_distance_saturated(
+    per_distance: &HashMap<String, usize>,
+    distance: &TransferDistance,
+) -> bool {
+    let near = per_distance.get("near").copied().unwrap_or(0);
+    let mid = per_distance.get("mid").copied().unwrap_or(0);
+    let far = per_distance.get("far").copied().unwrap_or(0);
+    match distance {
+        TransferDistance::Near => near >= (mid + far).max(2),
+        TransferDistance::Mid => mid > (far + 2),
+        TransferDistance::Far => false,
+    }
+}
+
 fn representation_family_for_expression(text: &str) -> &'static str {
     let lower = text.to_ascii_lowercase();
     if lower.contains(" because ")
@@ -2564,57 +2913,48 @@ fn representation_family_from_source_kind(source_kind: &str) -> &'static str {
 }
 
 fn artifact_probe_expression(payload: &serde_json::Value, title: &str) -> Option<String> {
-    payload
-        .get("expression")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            payload
-                .get("subject")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            payload
-                .get("cause")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            let trimmed = title.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        })
+    compact_artifact_probe_text(title, payload)
 }
 
-fn belief_probe_expression(domain: &str, subject: &str, predicate: &str, value: &str) -> String {
-    if value.trim().is_empty() {
-        grounded_relation_check_prompt(domain, &format!("{subject} {predicate}"))
+fn belief_probe_expression(
+    domain: &str,
+    subject: &str,
+    predicate: &str,
+    value: &str,
+) -> Option<String> {
+    let seed = if value.trim().is_empty() {
+        format!("{subject} {predicate}")
     } else {
-        grounded_relation_check_prompt(domain, &format!("{subject} {predicate} {value}"))
-    }
+        format!("{subject} {predicate} {value}")
+    };
+    compact_grounded_claim(&seed).map(|compact| grounded_relation_check_prompt(domain, &compact))
 }
 
-fn fact_probe_expression(domain: &str, subject: &str, predicate: &str, value: &str) -> String {
-    if value.trim().is_empty() {
-        grounded_relation_check_prompt(domain, &format!("{subject} {predicate}"))
+fn fact_probe_expression(
+    domain: &str,
+    subject: &str,
+    predicate: &str,
+    value: &str,
+) -> Option<String> {
+    let seed = if value.trim().is_empty() {
+        format!("{subject} {predicate}")
     } else {
-        grounded_relation_check_prompt(domain, &format!("{subject} {predicate} {value}"))
-    }
+        format!("{subject} {predicate} {value}")
+    };
+    compact_grounded_claim(&seed).map(|compact| grounded_relation_check_prompt(domain, &compact))
 }
 
-fn causal_probe_expression(domain: &str, cause: &str, effect: &str) -> String {
-    grounded_causal_check_prompt(domain, &format!("{cause} leads to {effect}"))
+fn causal_probe_expression(domain: &str, cause: &str, effect: &str) -> Option<String> {
+    let cause = compact_grounded_claim(cause)?;
+    let effect = compact_grounded_claim(effect)?;
+    Some(grounded_causal_check_prompt(
+        domain,
+        &format!("{cause} leads to {effect}"),
+    ))
 }
 
 fn grounded_prompt_from_focus(domain: &str, expression: &str) -> Option<String> {
-    let trimmed = expression.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let trimmed = compact_grounded_claim(expression)?;
     let lower = trimmed.to_ascii_lowercase();
     if [
         "first ",
@@ -2630,7 +2970,7 @@ fn grounded_prompt_from_focus(domain: &str, expression: &str) -> Option<String> 
     .iter()
     .any(|needle| lower.contains(needle))
     {
-        return Some(grounded_procedure_check_prompt(domain, trimmed));
+        return Some(grounded_procedure_check_prompt(domain, &trimmed));
     }
     if [
         "because",
@@ -2646,7 +2986,7 @@ fn grounded_prompt_from_focus(domain: &str, expression: &str) -> Option<String> 
     .iter()
     .any(|needle| lower.contains(needle))
     {
-        return Some(grounded_causal_check_prompt(domain, trimmed));
+        return Some(grounded_causal_check_prompt(domain, &trimmed));
     }
     if [
         "real-world",
@@ -2659,9 +2999,9 @@ fn grounded_prompt_from_focus(domain: &str, expression: &str) -> Option<String> 
     .iter()
     .any(|needle| lower.contains(needle))
     {
-        return Some(grounded_concrete_case_prompt(domain, trimmed));
+        return Some(grounded_concrete_case_prompt(domain, &trimmed));
     }
-    Some(grounded_relation_check_prompt(domain, trimmed))
+    Some(grounded_relation_check_prompt(domain, &trimmed))
 }
 
 fn canonical_followup_seed(expression: &str) -> Option<String> {
@@ -2807,7 +3147,10 @@ fn can_queue_source_domain_task(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use sare_memory::{Belief, CausalLink, Fact, WorldModelRepo};
+    use sare_memory::{
+        AbstractionKind, AbstractionOrigin, AbstractionRecord, AbstractionRepo, AbstractionStatus,
+        Belief, CausalLink, Fact, WorldModelRepo,
+    };
 
     #[test]
     fn strong_cross_representation_signal_is_stricter_for_symbolic_domains() {
@@ -2917,6 +3260,27 @@ mod tests {
                 .and_then(serde_json::Value::as_str)
                 == Some("causal_mechanism")
         }));
+    }
+
+    #[test]
+    fn generate_verified_explanation_tasks_skips_worked_solution_blobs() {
+        let db = Db::open_in_memory().unwrap();
+        let created = InternalTaskGenerator
+            .generate_verified_explanation_tasks(
+                &db,
+                vec![json!({
+                    "domain": "logic",
+                    "subject": "### 1. Problem Statement Solve x",
+                    "explanation": "Solution Strategy: We will solve for y and then convert back to x. Final Answer: 4"
+                })],
+                1,
+            )
+            .unwrap();
+        assert_eq!(created, 0);
+        let pending = LearningRepo::new(&db)
+            .pending_tasks_by_source("grounded_review", 8)
+            .unwrap();
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -3107,5 +3471,145 @@ mod tests {
             .generate_from_surprise(&db, "technology", 2.5, 2)
             .unwrap();
         assert_eq!(created, 0);
+    }
+
+    #[test]
+    fn eval_verified_abstraction_emits_transfer_task() {
+        let db = Db::open_in_memory().unwrap();
+        LearningRepo::new(&db)
+            .upsert_artifact(&sare_memory::ArtifactRecord {
+                artifact_key: "artifact::technology::pipeline".into(),
+                domain: "technology".into(),
+                source_kind: "book".into(),
+                source_locator: "test://book".into(),
+                title: "Pipeline note".into(),
+                verified: true,
+                priority_boost: 1.0,
+                reused_in_solving: 2,
+                heldout_target_wins: 1,
+                heldout_target_tests: 1,
+                free_solve_gain: 0.3,
+                payload: serde_json::json!({
+                    "expression": "A request pipeline trades latency for throughput when batching is enabled"
+                }),
+            })
+            .unwrap();
+        let abstraction = AbstractionRecord {
+            id: "abstraction::algebra::identity".into(),
+            kind: AbstractionKind::RewriteRule,
+            status: AbstractionStatus::EvalVerified,
+            origin: AbstractionOrigin::RuleInduction,
+            canonical_form: "x + 0 => x".into(),
+            description: "additive identity".into(),
+            domain: "algebra".into(),
+            source_domains: vec!["algebra".into()],
+            representation_family: "symbolic".into(),
+            structural_role: Some("identity".into()),
+            prerequisites: vec![],
+            invariants: vec!["value_preserved".into()],
+            support_count: 3,
+            eval_pass_rate: 1.0,
+            transfer_pass_rate: 0.0,
+            retention_pass_rate: 0.0,
+            confidence: 0.8,
+            novelty: 0.4,
+            reuse_count: 0,
+            failure_count: 0,
+            last_verified_at: None,
+            last_transfer_at: None,
+            last_used_at: None,
+            payload: serde_json::json!({"transform_id": "add_zero_elim"}),
+        };
+        AbstractionRepo::new(&db).upsert(&abstraction).unwrap();
+
+        let created = InternalTaskGenerator
+            .generate_from_transfer_opportunities(&db, 2)
+            .unwrap();
+        assert!(created >= 1);
+
+        let tasks = LearningRepo::new(&db)
+            .pending_tasks_by_source("transfer_probe", 32)
+            .unwrap();
+        assert!(tasks.iter().any(|task| {
+            task.artifact_key
+                .starts_with("abstraction_transfer::abstraction::algebra::identity::")
+                && task.suite_name == "abstraction_transfer::algebra::technology"
+        }));
+    }
+
+    #[test]
+    fn repeated_generation_dedupes_abstraction_transfer_tasks() {
+        let db = Db::open_in_memory().unwrap();
+        LearningRepo::new(&db)
+            .upsert_artifact(&sare_memory::ArtifactRecord {
+                artifact_key: "artifact::technology::queue".into(),
+                domain: "technology".into(),
+                source_kind: "book".into(),
+                source_locator: "test://book".into(),
+                title: "Queue note".into(),
+                verified: true,
+                priority_boost: 1.0,
+                reused_in_solving: 1,
+                heldout_target_wins: 1,
+                heldout_target_tests: 2,
+                free_solve_gain: 0.2,
+                payload: serde_json::json!({
+                    "expression": "A service scales worker count with queue depth"
+                }),
+            })
+            .unwrap();
+        AbstractionRepo::new(&db)
+            .upsert(&AbstractionRecord {
+                id: "abstraction::algebra::identity".into(),
+                kind: AbstractionKind::RewriteRule,
+                status: AbstractionStatus::EvalVerified,
+                origin: AbstractionOrigin::RuleInduction,
+                canonical_form: "x + 0 => x".into(),
+                description: "additive identity".into(),
+                domain: "algebra".into(),
+                source_domains: vec!["algebra".into()],
+                representation_family: "symbolic".into(),
+                structural_role: Some("identity".into()),
+                prerequisites: vec![],
+                invariants: vec!["value_preserved".into()],
+                support_count: 2,
+                eval_pass_rate: 1.0,
+                transfer_pass_rate: 0.0,
+                retention_pass_rate: 0.0,
+                confidence: 0.7,
+                novelty: 0.4,
+                reuse_count: 0,
+                failure_count: 0,
+                last_verified_at: None,
+                last_transfer_at: None,
+                last_used_at: None,
+                payload: serde_json::json!({"transform_id": "add_zero_elim"}),
+            })
+            .unwrap();
+
+        let first = InternalTaskGenerator
+            .generate_from_transfer_opportunities(&db, 2)
+            .unwrap();
+        let second = InternalTaskGenerator
+            .generate_from_transfer_opportunities(&db, 2)
+            .unwrap();
+        assert!(first >= 1);
+        assert_eq!(second, 0);
+    }
+
+    #[test]
+    fn transfer_generation_limits_near_when_mid_and_far_are_scarce() {
+        let mut per_distance = HashMap::new();
+        per_distance.insert("near".to_string(), 2);
+        per_distance.insert("mid".to_string(), 0);
+        per_distance.insert("far".to_string(), 0);
+        assert!(transfer_distance_saturated(
+            &per_distance,
+            &TransferDistance::Near
+        ));
+        assert!(!transfer_distance_saturated(
+            &per_distance,
+            &TransferDistance::Far
+        ));
     }
 }

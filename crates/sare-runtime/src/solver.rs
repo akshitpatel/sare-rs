@@ -23,13 +23,21 @@ use sare_core::{
 use sare_memory::{CausalLink, Db, Episode, EpisodesRepo, Fact, LearningRepo, WorldModelRepo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
+
+use crate::text_hygiene::compact_causal_summary;
 
 use crate::algorithm_selector::{AlgorithmSelector, SelectorConfig, Strategy};
 use crate::embeddings::EmbeddingsIndex;
 use crate::event_bus::{events, publish};
+use crate::generalization::{
+    AbstractionEvidence, AbstractionKind, AbstractionOrigin, GeneralizationEngine,
+    PredictionLedgerEntry, ProposedAbstraction,
+};
 use crate::latent_memory::LatentMemory;
 use crate::predictive_engine::PredictiveEngine;
 use crate::reflection::ReflectionEngine;
@@ -166,6 +174,12 @@ pub struct LearnItemReport {
     pub surprise: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_surprise: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction_ledger_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstraction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_opportunity_id: Option<String>,
     pub transfer_outcome: Option<serde_json::Value>,
     pub rescue_source: Option<String>,
     pub error: Option<String>,
@@ -239,6 +253,19 @@ enum GroundedFailureKind {
     RouteRejected,
 }
 
+#[derive(Debug, Clone)]
+struct PredictionLedgerSeed {
+    id: String,
+    domain: String,
+    source_kind: String,
+    expression: String,
+    predicted_transform: Option<String>,
+    predicted_mechanism: Option<String>,
+    expected_evidence: Vec<String>,
+    abstraction_id: Option<String>,
+    transfer_opportunity_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct GroundedAnswerSelection {
     best: Option<GroundedAnswer>,
@@ -304,6 +331,8 @@ impl SolveLoop {
                 .domain
                 .clone()
                 .unwrap_or_else(|| infer_domain(&item.expression));
+            let (linked_abstraction_id, linked_transfer_opportunity_id) =
+                linked_generalization_ids(item);
 
             if should_route_to_grounded_solver(item, &domain) {
                 let routed = self.run_grounded_item(db, item, &domain)?;
@@ -325,6 +354,26 @@ impl SolveLoop {
                 Ok(g) => g,
                 Err(e) => {
                     stats.parse_errors += 1;
+                    let prediction_seed = prediction_seed(
+                        &domain,
+                        item,
+                        Some("parse_error".into()),
+                        None,
+                        linked_abstraction_id.clone(),
+                        linked_transfer_opportunity_id.clone(),
+                        vec!["parseable_expression".into()],
+                    );
+                    let _ = record_prediction_start(db, &prediction_seed);
+                    let _ = record_prediction_finish(
+                        db,
+                        &prediction_seed,
+                        false,
+                        Some(format!("parse error: {e}")),
+                        Some("parse_error".into()),
+                        Some("parse_failure".into()),
+                        vec!["parse_error".into()],
+                        1.0,
+                    );
                     per_item.push(LearnItemReport {
                         expression: item.expression.clone(),
                         domain: domain.clone(),
@@ -343,6 +392,9 @@ impl SolveLoop {
                         predicted_delta: None,
                         surprise: None,
                         avg_surprise: None,
+                        prediction_ledger_id: Some(prediction_seed.id),
+                        abstraction_id: linked_abstraction_id.clone(),
+                        transfer_opportunity_id: linked_transfer_opportunity_id.clone(),
                         transfer_outcome: None,
                         rescue_source: None,
                         error: Some(format!("parse error: {e}")),
@@ -369,6 +421,16 @@ impl SolveLoop {
             );
             let scorer = self.attention_for_item(&working_memory, &item.expression);
             let scorer_ref = scorer.as_deref();
+            let prediction_seed = prediction_seed(
+                &domain,
+                item,
+                Some(strategy.as_str().to_string()),
+                Some("symbolic_search".into()),
+                linked_abstraction_id.clone(),
+                linked_transfer_opportunity_id.clone(),
+                symbolic_expected_evidence(item, &domain),
+            );
+            let _ = record_prediction_start(db, &prediction_seed);
             let (algorithm_used, mut summary) = self.run_strategy(&graph, strategy, scorer_ref);
             let mut rescue_source = None;
             if !summary.solved {
@@ -450,6 +512,18 @@ impl SolveLoop {
                     "predictive engine observed high surprise"
                 );
             }
+            let _ = record_prediction_finish(
+                db,
+                &prediction_seed,
+                summary.solved,
+                Some(format!("{:?}", summary.final_graph)),
+                Some(actual_transform.clone()),
+                rescue_source
+                    .clone()
+                    .or_else(|| Some(algorithm_used.to_string())),
+                symbolic_observed_evidence(&summary, rescue_source.as_deref()),
+                (actual_delta - predicted_delta).abs(),
+            );
 
             // Persist the episode.
             let mut ep = Episode::new(&domain, &item.expression, summary.solved);
@@ -466,6 +540,9 @@ impl SolveLoop {
                 "suite_name": item.suite_name,
                 "heldout": item.heldout,
                 "transfer_outcome": transfer_outcome,
+                "prediction_ledger_id": prediction_seed.id.clone(),
+                "abstraction_id": linked_abstraction_id.clone(),
+                "transfer_opportunity_id": linked_transfer_opportunity_id.clone(),
                 "rescue_source": rescue_source,
                 "working_attention": attention_features,
                 "working_memory_summary": {
@@ -527,6 +604,9 @@ impl SolveLoop {
                 predicted_delta: Some(predicted_delta),
                 surprise: Some((actual_delta - predicted_delta).abs()),
                 avg_surprise: Some(avg_surprise),
+                prediction_ledger_id: Some(prediction_seed.id),
+                abstraction_id: linked_abstraction_id,
+                transfer_opportunity_id: linked_transfer_opportunity_id,
                 transfer_outcome,
                 rescue_source,
                 error: None,
@@ -578,11 +658,23 @@ impl SolveLoop {
         persist_episode: bool,
     ) -> Result<LearnItemReport> {
         let started = Instant::now();
+        let (linked_abstraction_id, linked_transfer_opportunity_id) =
+            linked_generalization_ids(item);
         let source_kind = item.source_kind.as_deref().unwrap_or("");
         let query = item.expression.trim();
         let query_family = representation_family_for_expression(query);
         let semantically_empty = semantically_empty_grounded_probe(query, domain);
         let prompt_intent = grounded_prompt_intent(query);
+        let prediction_seed = prediction_seed(
+            domain,
+            item,
+            Some("semantic_grounding".into()),
+            Some(query_family.to_string()),
+            linked_abstraction_id.clone(),
+            linked_transfer_opportunity_id.clone(),
+            grounded_expected_evidence(prompt_intent, query_family),
+        );
+        let _ = record_prediction_start(db, &prediction_seed);
 
         let mut semantic_hits = Vec::new();
         let mut latent_hits = Vec::new();
@@ -590,11 +682,7 @@ impl SolveLoop {
         let mut causal_links = Vec::new();
         let mut inferred_facts = Vec::new();
         if !semantically_empty {
-            let mut embeddings = EmbeddingsIndex::load(db)?;
-            if embeddings.is_empty() {
-                let _ = embeddings.rebuild_from_memory(db, 2_000)?;
-                let _ = embeddings.save(db);
-            }
+            let embeddings = EmbeddingsIndex::load_ready(db, 2_000)?;
             let retrieval_query = format!("{domain} {query}");
             semantic_hits = embeddings.query_hybrid(&retrieval_query, domain, 6, true);
             let mut latent_memory = LatentMemory::load(db).unwrap_or_default();
@@ -758,6 +846,31 @@ impl SolveLoop {
             .collect::<Vec<_>>();
         let semantic_to_answer_conversion =
             semantic_to_answer_conversion(grounded_answer.as_ref(), &semantic_hits);
+        let mut abstraction_candidate_ids = Vec::new();
+        if solved {
+            let generalization = GeneralizationEngine::new(db);
+            for proposed in grounded_abstraction_candidates(
+                item,
+                domain,
+                prompt_intent,
+                grounded_answer.as_ref(),
+            ) {
+                let record = generalization.upsert_candidate(&proposed)?;
+                abstraction_candidate_ids.push(record.id);
+            }
+            for proposed in crate::fact_inference::FactInference::abstraction_candidates(
+                domain,
+                &inferred_facts,
+            ) {
+                let record = generalization.upsert_candidate(&proposed)?;
+                abstraction_candidate_ids.push(record.id);
+            }
+            abstraction_candidate_ids.sort();
+            abstraction_candidate_ids.dedup();
+        }
+        let actual_abstraction_id = linked_abstraction_id
+            .clone()
+            .or_else(|| abstraction_candidate_ids.first().cloned());
 
         let mut semantic_support = serde_json::Map::new();
         semantic_support.insert("query_family".into(), json!(query_family));
@@ -834,6 +947,10 @@ impl SolveLoop {
             "semantic_to_answer_conversion".into(),
             json!(semantic_to_answer_conversion),
         );
+        semantic_support.insert(
+            "abstraction_candidates".into(),
+            json!(abstraction_candidate_ids.clone()),
+        );
         semantic_support.insert("route_confident".into(), json!(route_confident));
         semantic_support.insert(
             "grounded_failure_kind".into(),
@@ -855,6 +972,33 @@ impl SolveLoop {
         semantic_support.insert("semantic_matches".into(), json!(semantic_matches_payload));
         semantic_support.insert("inference_traces".into(), json!(inference_traces_payload));
         semantic_support.insert("latent_matches".into(), json!(latent_matches_payload));
+        let observed_evidence = grounded_observed_evidence(
+            grounded_answer.as_ref(),
+            grounded_failure_kind,
+            &abstraction_candidate_ids,
+            &inferred_facts,
+        );
+        let _ = record_prediction_finish(
+            db,
+            &prediction_seed,
+            solved,
+            grounded_answer.as_ref().map(|answer| answer.text.clone()),
+            Some(algorithm_used.to_string()),
+            grounded_answer
+                .as_ref()
+                .map(|answer| answer.source.clone())
+                .or_else(|| {
+                    grounded_failure_kind
+                        .map(grounded_failure_kind_label)
+                        .map(str::to_string)
+                }),
+            observed_evidence,
+            semantic_support
+                .get("semantic_to_answer_conversion")
+                .and_then(Value::as_f64)
+                .map(|conversion| (1.0 - conversion).max(0.0))
+                .unwrap_or_else(|| if solved { 0.1 } else { 1.0 }),
+        );
 
         let episode_uuid = if persist_episode {
             let mut ep = Episode::new(domain.to_string(), item.expression.clone(), solved);
@@ -874,6 +1018,10 @@ impl SolveLoop {
                 "suite_name": item.suite_name,
                 "heldout": item.heldout,
                 "transfer_outcome": transfer_outcome,
+                "prediction_ledger_id": prediction_seed.id.clone(),
+                "abstraction_id": actual_abstraction_id.clone(),
+                "transfer_opportunity_id": linked_transfer_opportunity_id.clone(),
+                "abstraction_candidates": abstraction_candidate_ids.clone(),
                 "semantic_route": true,
                 "semantic_support": semantic_support,
                 "via": "SolveLoop::run_grounded_item",
@@ -907,6 +1055,9 @@ impl SolveLoop {
             predicted_delta: Some(if solved { 0.55 } else { 0.0 }),
             surprise: None,
             avg_surprise: None,
+            prediction_ledger_id: Some(prediction_seed.id),
+            abstraction_id: actual_abstraction_id,
+            transfer_opportunity_id: linked_transfer_opportunity_id,
             transfer_outcome,
             rescue_source: None,
             error,
@@ -1249,6 +1400,85 @@ fn grounded_answer_payload_value(answer: &GroundedAnswer) -> serde_json::Value {
         "procedural_step_count": answer.procedural_step_count,
         "verified": answer.verified,
     })
+}
+
+fn grounded_abstraction_candidates(
+    item: &SolveItem,
+    domain: &str,
+    prompt_intent: GroundedPromptIntent,
+    answer: Option<&GroundedAnswer>,
+) -> Vec<ProposedAbstraction> {
+    let Some(answer) = answer else {
+        return Vec::new();
+    };
+    let (kind, representation_family, description) = match answer.kind {
+        GroundedAnswerKind::Relation => (
+            AbstractionKind::RelationFrame,
+            "grounded",
+            "verified grounded relation",
+        ),
+        GroundedAnswerKind::Causal => (
+            AbstractionKind::CausalSchema,
+            "causal",
+            "verified grounded causal schema",
+        ),
+        GroundedAnswerKind::Procedural => (
+            AbstractionKind::ProcedureSchema,
+            "procedural",
+            "verified grounded procedure schema",
+        ),
+        GroundedAnswerKind::ConcreteCase => (
+            AbstractionKind::ConceptSchema,
+            "textual",
+            "verified grounded concept schema",
+        ),
+    };
+    let structural_role = match kind {
+        AbstractionKind::RelationFrame => "relation",
+        AbstractionKind::CausalSchema => "causal",
+        AbstractionKind::ProcedureSchema => "procedure",
+        AbstractionKind::ConceptSchema => "concept",
+        AbstractionKind::RewriteRule => "rewrite_rule",
+    };
+    let evidence = AbstractionEvidence {
+        abstraction_id: String::new(),
+        evidence_kind: "grounded_answer".into(),
+        domain: domain.to_string(),
+        episode_uuid: None,
+        task_key: Some(item.expression.clone()),
+        artifact_key: item.artifact_key.clone(),
+        support_weight: answer.evidence_score,
+        metadata: json!({
+            "prompt_intent": grounded_prompt_intent_label(prompt_intent),
+            "answer": grounded_answer_payload_value(answer),
+            "source_kind": item.source_kind.clone(),
+            "suite_name": item.suite_name.clone(),
+            "heldout": item.heldout,
+        }),
+    };
+    vec![ProposedAbstraction {
+        kind,
+        origin: AbstractionOrigin::GroundedSolver,
+        canonical_form: format!(
+            "{}::{}",
+            grounded_answer_kind_label(answer.kind),
+            answer.text.to_lowercase()
+        ),
+        description: format!("{description}: {}", item.expression),
+        domain: domain.to_string(),
+        representation_family: representation_family.into(),
+        structural_role: Some(structural_role.to_string()),
+        prerequisites: Vec::new(),
+        invariants: vec![grounded_prompt_intent_label(prompt_intent).to_string()],
+        evidence: vec![evidence],
+        payload: json!({
+            "query": item.expression.clone(),
+            "answer": grounded_answer_payload_value(answer),
+            "source_kind": item.source_kind.clone(),
+            "suite_name": item.suite_name.clone(),
+            "structural_role": structural_role,
+        }),
+    }]
 }
 
 fn semantic_match_payload_value(hit: &crate::embeddings::SemanticMatch) -> serde_json::Value {
@@ -1650,6 +1880,9 @@ fn extract_answers_from_causal_links(
     let mut out = Vec::new();
     for link in causal_links {
         let text = causal_link_statement(link);
+        if text.is_empty() {
+            continue;
+        }
         let terms = fact_text_terms(&text);
         let coverage = overlap_count(query_terms, &terms);
         if coverage == 0 {
@@ -1834,16 +2067,15 @@ fn inferred_fact_statement(fact: &crate::fact_inference::InferredFact) -> String
 }
 
 fn causal_link_statement(link: &CausalLink) -> String {
-    let mechanism = link.mechanism.trim();
+    let Some((cause, effect, mechanism)) =
+        compact_causal_summary(&link.cause, &link.effect, &link.mechanism)
+    else {
+        return String::new();
+    };
     if mechanism.is_empty() {
-        format!("{} leads to {}", link.cause.trim(), link.effect.trim())
+        format!("{cause} leads to {effect}")
     } else {
-        format!(
-            "{} leads to {} because {}",
-            link.cause.trim(),
-            link.effect.trim(),
-            mechanism
-        )
+        format!("{cause} leads to {effect} because {mechanism}")
     }
 }
 
@@ -2166,6 +2398,160 @@ fn grounded_transfer_outcome(
             .unwrap_or_else(|| query_family.to_string()),
         "semantic_support_score": top_score,
     }))
+}
+
+fn linked_generalization_ids(item: &SolveItem) -> (Option<String>, Option<String>) {
+    let metadata = item.task_context.as_ref();
+    (
+        metadata
+            .and_then(|value| value.get("abstraction_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        metadata
+            .and_then(|value| value.get("transfer_opportunity_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    )
+}
+
+fn prediction_seed(
+    domain: &str,
+    item: &SolveItem,
+    predicted_transform: Option<String>,
+    predicted_mechanism: Option<String>,
+    abstraction_id: Option<String>,
+    transfer_opportunity_id: Option<String>,
+    expected_evidence: Vec<String>,
+) -> PredictionLedgerSeed {
+    let mut hasher = DefaultHasher::new();
+    domain.hash(&mut hasher);
+    item.expression.hash(&mut hasher);
+    item.source_kind.hash(&mut hasher);
+    let expression_hash = hasher.finish();
+    PredictionLedgerSeed {
+        id: format!(
+            "prediction::{domain}::{:016x}::{}",
+            expression_hash,
+            Utc::now().timestamp_micros()
+        ),
+        domain: domain.to_string(),
+        source_kind: item.source_kind.clone().unwrap_or_else(|| "unknown".into()),
+        expression: item.expression.clone(),
+        predicted_transform,
+        predicted_mechanism,
+        expected_evidence,
+        abstraction_id,
+        transfer_opportunity_id,
+    }
+}
+
+fn record_prediction_start(db: &Db, seed: &PredictionLedgerSeed) -> Result<()> {
+    GeneralizationEngine::new(db).record_prediction(&PredictionLedgerEntry {
+        id: seed.id.clone(),
+        domain: seed.domain.clone(),
+        source_kind: seed.source_kind.clone(),
+        expression: seed.expression.clone(),
+        predicted_answer: None,
+        predicted_transform: seed.predicted_transform.clone(),
+        predicted_mechanism: seed.predicted_mechanism.clone(),
+        expected_evidence: seed.expected_evidence.clone(),
+        actual_answer: None,
+        actual_transform: None,
+        actual_mechanism: None,
+        observed_evidence: Vec::new(),
+        solved: false,
+        surprise: 0.0,
+        abstraction_id: seed.abstraction_id.clone(),
+        transfer_opportunity_id: seed.transfer_opportunity_id.clone(),
+        created_at: Utc::now().to_rfc3339(),
+    })
+}
+
+fn record_prediction_finish(
+    db: &Db,
+    seed: &PredictionLedgerSeed,
+    solved: bool,
+    actual_answer: Option<String>,
+    actual_transform: Option<String>,
+    actual_mechanism: Option<String>,
+    observed_evidence: Vec<String>,
+    surprise: f64,
+) -> Result<()> {
+    GeneralizationEngine::new(db).record_prediction(&PredictionLedgerEntry {
+        id: seed.id.clone(),
+        domain: seed.domain.clone(),
+        source_kind: seed.source_kind.clone(),
+        expression: seed.expression.clone(),
+        predicted_answer: None,
+        predicted_transform: seed.predicted_transform.clone(),
+        predicted_mechanism: seed.predicted_mechanism.clone(),
+        expected_evidence: seed.expected_evidence.clone(),
+        actual_answer,
+        actual_transform,
+        actual_mechanism,
+        observed_evidence,
+        solved,
+        surprise,
+        abstraction_id: seed.abstraction_id.clone(),
+        transfer_opportunity_id: seed.transfer_opportunity_id.clone(),
+        created_at: Utc::now().to_rfc3339(),
+    })
+}
+
+fn symbolic_expected_evidence(item: &SolveItem, domain: &str) -> Vec<String> {
+    let mut evidence = vec![format!("domain:{domain}")];
+    if let Some(source_kind) = &item.source_kind {
+        evidence.push(format!("source:{source_kind}"));
+    }
+    if let Some(suite_name) = &item.suite_name {
+        evidence.push(format!("suite:{suite_name}"));
+    }
+    evidence
+}
+
+fn symbolic_observed_evidence(summary: &SearchSummary, rescue_source: Option<&str>) -> Vec<String> {
+    let mut evidence = summary.transforms_applied.clone();
+    if let Some(rescue_source) = rescue_source {
+        evidence.push(format!("rescue:{rescue_source}"));
+    }
+    evidence
+}
+
+fn grounded_expected_evidence(
+    prompt_intent: GroundedPromptIntent,
+    query_family: &str,
+) -> Vec<String> {
+    vec![
+        format!(
+            "prompt_intent:{}",
+            grounded_prompt_intent_label(prompt_intent)
+        ),
+        format!("query_family:{query_family}"),
+    ]
+}
+
+fn grounded_observed_evidence(
+    grounded_answer: Option<&GroundedAnswer>,
+    failure_kind: Option<GroundedFailureKind>,
+    abstraction_candidate_ids: &[String],
+    inferred_facts: &[crate::fact_inference::InferredFact],
+) -> Vec<String> {
+    let mut evidence = grounded_answer
+        .map(|answer| answer.evidence_terms.clone())
+        .unwrap_or_default();
+    if let Some(kind) = failure_kind {
+        evidence.push(format!("failure:{}", grounded_failure_kind_label(kind)));
+    }
+    if !abstraction_candidate_ids.is_empty() {
+        evidence.push(format!(
+            "abstractions:{}",
+            abstraction_candidate_ids.join(",")
+        ));
+    }
+    for fact in inferred_facts.iter().take(2) {
+        evidence.push(format!("inference:{}", fact.trace.rule));
+    }
+    evidence
 }
 
 fn infer_domain(expression: &str) -> String {
@@ -2591,7 +2977,10 @@ fn predicted_delta_for_strategy(strategy: Strategy, initial_energy: f64, solved:
 mod tests {
     use super::*;
     use crate::latent_memory::{LatentMemory, LatentPrototype};
-    use sare_memory::{ArtifactRecord, Fact, LearningRepo};
+    use sare_memory::{
+        AbstractionKind, AbstractionOrigin, AbstractionRecord, AbstractionRepo, AbstractionStatus,
+        ArtifactRecord, Fact, LearningRepo, TransferDistance, TransferOpportunity,
+    };
 
     #[test]
     fn run_batch_solves_mix_of_problems_and_persists() {
@@ -2671,6 +3060,99 @@ mod tests {
         assert_eq!(fallback_ctx.source_domain, "chemistry");
         assert_eq!(fallback_ctx.target_domain, "technology");
         assert_eq!(fallback_ctx.proposed_transform, "latent_memory");
+    }
+
+    #[test]
+    fn solved_transfer_probe_records_prediction_ledger_with_linked_ids() {
+        let db = Db::open_in_memory().unwrap();
+        AbstractionRepo::new(&db)
+            .upsert(&AbstractionRecord {
+                id: "abstraction::algebra::identity".into(),
+                kind: AbstractionKind::RewriteRule,
+                status: AbstractionStatus::EvalVerified,
+                origin: AbstractionOrigin::RuleInduction,
+                canonical_form: "x + 0 => x".into(),
+                description: "identity".into(),
+                domain: "algebra".into(),
+                source_domains: vec!["algebra".into()],
+                representation_family: "symbolic".into(),
+                structural_role: Some("identity".into()),
+                prerequisites: vec![],
+                invariants: vec!["value_preserved".into()],
+                support_count: 2,
+                eval_pass_rate: 1.0,
+                transfer_pass_rate: 0.0,
+                retention_pass_rate: 0.0,
+                confidence: 0.8,
+                novelty: 0.2,
+                reuse_count: 0,
+                failure_count: 0,
+                last_verified_at: Some(Utc::now().to_rfc3339()),
+                last_transfer_at: None,
+                last_used_at: None,
+                payload: json!({"lhs": "x+0", "rhs": "x"}),
+            })
+            .unwrap();
+        AbstractionRepo::new(&db)
+            .upsert_transfer(&TransferOpportunity {
+                id: "transfer::identity::word_problems".into(),
+                abstraction_id: "abstraction::algebra::identity".into(),
+                source_domain: "algebra".into(),
+                target_domain: "word_problems".into(),
+                target_representation_family: "textual".into(),
+                mapping: json!({}),
+                expected_invariants: vec!["value_preserved".into()],
+                distance: TransferDistance::Near,
+                confidence: 0.8,
+                status: "pending".into(),
+                generated_from: "test".into(),
+                created_at: Utc::now().to_rfc3339(),
+                last_attempt_at: None,
+            })
+            .unwrap();
+
+        let mut loop_ = SolveLoop::new();
+        let report = loop_
+            .run_batch(
+                &db,
+                &[SolveItem::new("(x + 0) + 0")
+                    .with_domain("word_problems")
+                    .with_source_kind("transfer_probe")
+                    .heldout(true)
+                    .with_suite_name("abstraction_transfer::algebra::word_problems")
+                    .with_artifact_key(
+                        "abstraction_transfer::abstraction::algebra::identity::word_problems::near",
+                    )
+                    .with_task_context(json!({
+                        "abstraction_id": "abstraction::algebra::identity",
+                        "transfer_opportunity_id": "transfer::identity::word_problems",
+                        "source_domain": "algebra",
+                        "target_domain": "word_problems",
+                        "source_representation": "symbolic",
+                        "generator_kind": "abstraction_transfer",
+                    }))],
+            )
+            .unwrap();
+
+        assert!(report.per_item[0].prediction_ledger_id.is_some());
+        assert_eq!(
+            report.per_item[0].abstraction_id.as_deref(),
+            Some("abstraction::algebra::identity")
+        );
+        let row: (String, String, String, i64) = db
+            .conn()
+            .query_row(
+                "SELECT abstraction_id, transfer_opportunity_id, source_kind, solved
+                 FROM prediction_ledger
+                 WHERE id = ?1",
+                [report.per_item[0].prediction_ledger_id.clone().unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "abstraction::algebra::identity");
+        assert_eq!(row.1, "transfer::identity::word_problems");
+        assert_eq!(row.2, "transfer_probe");
+        assert_eq!(row.3, 1);
     }
 
     #[test]
@@ -2801,6 +3283,11 @@ mod tests {
         assert_eq!(report.per_item[0].algorithm_used, "semantic_grounding");
         assert!(!report.per_item[0].solved);
         assert!(report.per_item[0].error.is_some());
+        let abstraction_rows: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM abstractions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(abstraction_rows, 0);
     }
 
     #[test]
@@ -2958,6 +3445,20 @@ mod tests {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .contains("leads to"));
+        assert!(payload
+            .get("abstraction_candidates")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false));
+        let causal_rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM abstractions WHERE kind = 'CausalSchema' AND domain = 'chemistry'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(causal_rows, 1);
     }
 
     #[test]
@@ -2999,6 +3500,15 @@ mod tests {
         assert_eq!(report.stats.parse_errors, 0);
         assert_eq!(report.per_item[0].algorithm_used, "semantic_grounding");
         assert!(report.per_item[0].solved);
+        let procedure_rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM abstractions WHERE kind = 'ProcedureSchema' AND domain = 'technology'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(procedure_rows, 1);
     }
 
     #[test]
@@ -3039,6 +3549,15 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
+        let relation_rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM abstractions WHERE kind = 'RelationFrame' AND domain = 'biology'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(relation_rows >= 1);
     }
 
     #[test]

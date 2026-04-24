@@ -1,24 +1,35 @@
-//! Lightweight semantic memory via TF-IDF + semantic projection + prototype clustering.
-//!
-//! No ML dependencies. Suitable for episode/rule retrieval by meaning,
-//! cross-domain analogy seeding, and schema matching.
+//! Hybrid semantic memory via TF-IDF + dense MiniLM embeddings + prototype clustering.
 //!
 //! Design:
 //!   - Build a corpus vocabulary from all ingested text/rules.
 //!   - Represent each document as a sparse TF-IDF vector.
+//!   - Attach a dense sentence embedding when the shared MiniLM encoder is available.
 //!   - Build reusable prototypes over domain-family / representation-family groups.
 //!   - Retrieve top-K documents with document similarity plus prototype support.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use candle_core::{Device, Tensor};
+use candle_nn::VarBuilder;
+use candle_transformers::models::bert::{BertModel, Config as BertConfig, DTYPE as BERT_DTYPE};
+use hf_hub::api::sync::Api as HfApi;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use tokenizers::Tokenizer;
 
 use sare_memory::{Db, LearningRepo};
 
+use crate::text_hygiene::compact_grounded_claim;
+
 const MAX_VOCAB: usize = 10_000;
 const MAX_INDEX: usize = 50_000;
-const SEMANTIC_DIM: usize = 192;
+const FALLBACK_SEMANTIC_DIM: usize = 192;
+const DENSE_SEMANTIC_DIM: usize = 384;
+const DENSE_MAX_SEQ_LEN: usize = 256;
+const DENSE_MODEL_ID: &str = "sentence-transformers/all-MiniLM-L6-v2";
+
+static DENSE_EMBEDDER: OnceLock<Option<Mutex<DenseEmbedder>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddingDoc {
@@ -76,17 +87,64 @@ struct EmbeddingsState {
     /// doc_id → dense semantic projection for low-overlap analogy recall
     #[serde(default)]
     semantic_index: HashMap<String, Vec<f64>>,
+    /// identifier for the semantic backend that produced semantic_index
+    #[serde(default)]
+    semantic_backend: String,
+    /// vector width for the semantic backend
+    #[serde(default)]
+    semantic_dim: usize,
     /// doc_id → document metadata
     metadata: HashMap<String, EmbeddingMeta>,
     /// clustered memory prototypes used to bias retrieval toward reusable abstractions
     prototypes: Vec<SemanticPrototype>,
+    #[serde(default)]
+    source_manifest: HashMap<String, String>,
     total_docs: u64,
     vocab: Vec<String>,
+}
+
+struct MemorySourceDoc {
+    doc: EmbeddingDoc,
+    version: String,
 }
 
 pub struct EmbeddingsIndex {
     state: EmbeddingsState,
     dirty: bool,
+}
+
+struct DenseEmbedder {
+    tokenizer: Tokenizer,
+    model: BertModel,
+    device: Device,
+    model_id: String,
+    backend_id: String,
+}
+
+pub fn semantic_similarity_for_texts(a: &str, b: &str) -> f64 {
+    let a_family = representation_family_for_text(a);
+    let b_family = representation_family_for_text(b);
+    let a_projection = semantic_projection(a, a_family);
+    let b_projection = semantic_projection(b, b_family);
+    let dense = if a_projection.len() == b_projection.len() {
+        dense_cosine(&a_projection, &b_projection)
+    } else {
+        0.0
+    };
+    let a_tokens = tokenize_enriched(a, a_family)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let b_tokens = tokenize_enriched(b, b_family)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let overlap = if a_tokens.is_empty() || b_tokens.is_empty() {
+        0.0
+    } else {
+        let intersection = a_tokens.intersection(&b_tokens).count() as f64;
+        let union = a_tokens.union(&b_tokens).count().max(1) as f64;
+        intersection / union
+    };
+    dense.max(overlap)
 }
 
 impl EmbeddingsIndex {
@@ -108,101 +166,67 @@ impl EmbeddingsIndex {
         Ok(idx)
     }
 
+    pub fn load_ready(db: &Db, limit: usize) -> Result<Self> {
+        let mut idx = Self::load(db)?;
+        let changed = idx.refresh_from_memory(db, limit)?;
+        if idx.dirty || changed > 0 {
+            idx.save(db)?;
+        }
+        Ok(idx)
+    }
+
     pub fn save(&self, db: &Db) -> Result<()> {
         let lr = LearningRepo::new(db);
         lr.save_snapshot("embeddings_index", &serde_json::to_value(&self.state)?)?;
         Ok(())
     }
 
+    pub fn total_docs(&self) -> usize {
+        self.state.total_docs as usize
+    }
+
+    pub fn source_doc_count(db: &Db, limit: usize) -> Result<usize> {
+        let facts_total: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM facts", [], |row| row.get(0))?;
+        let artifacts_total: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM acquisition_artifacts WHERE verified = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((facts_total.min(limit as i64) + artifacts_total.min(limit as i64)) as usize)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.state.total_docs == 0 || self.state.index.is_empty()
+    }
+
+    pub fn needs_rebuild(&self) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if self.state.semantic_index.len() != self.state.index.len() {
+            return true;
+        }
+        let expected_backend = current_semantic_backend_id();
+        let expected_dim = current_semantic_dim();
+        self.state.semantic_backend != expected_backend || self.state.semantic_dim != expected_dim
     }
 
     /// Rebuild a compact semantic index from durable memory.
     pub fn rebuild_from_memory(&mut self, db: &Db, limit: usize) -> Result<usize> {
         self.state = EmbeddingsState::default();
         self.dirty = false;
+        self.state.semantic_backend = current_semantic_backend_id();
+        self.state.semantic_dim = current_semantic_dim();
 
+        let docs = collect_memory_docs(db, limit)?;
         let mut added = 0usize;
-        let mut stmt = db.conn().prepare_cached(
-            "SELECT domain, subject, predicate, value, confidence, evidence_for, evidence_against
-             FROM facts
-             ORDER BY confidence DESC, updated_at DESC
-             LIMIT ?1",
-        )?;
-        let fact_docs = stmt
-            .query_map(params![limit as i64], |row| {
-                let domain: String = row.get(0)?;
-                let subject: String = row.get(1)?;
-                let predicate: String = row.get(2)?;
-                let value: String = row.get(3)?;
-                let confidence: f64 = row.get(4)?;
-                let evidence_for: i64 = row.get(5)?;
-                let evidence_against: i64 = row.get(6)?;
-                Ok(EmbeddingDoc {
-                    id: format!("fact::{domain}::{subject}::{predicate}"),
-                    domain,
-                    text: format!(
-                        "{subject} {predicate} {value} __meta_learning_value={:.3} __meta_transfer_value={:.3}",
-                        fact_learning_value(confidence, evidence_for, evidence_against),
-                        fact_transfer_value(confidence, evidence_for)
-                    ),
-                    source_kind: format!(
-                        "fact::{:.3}::{:.3}",
-                        fact_learning_value(confidence, evidence_for, evidence_against),
-                        fact_transfer_value(confidence, evidence_for)
-                    ),
-                    representation_family: "grounded".into(),
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for doc in fact_docs {
-            self.add(&doc);
-            added += 1;
-        }
-
-        let mut stmt = db.conn().prepare_cached(
-            "SELECT artifact_key, domain, source_kind, title, payload_json,
-                    priority_boost, reused_in_solving, heldout_target_wins, heldout_target_tests, free_solve_gain
-             FROM acquisition_artifacts
-             WHERE verified = 1
-             ORDER BY updated_at DESC
-             LIMIT ?1",
-        )?;
-        let artifact_docs = stmt
-            .query_map(params![limit as i64], |row| {
-                let id: String = row.get(0)?;
-                let domain: String = row.get(1)?;
-                let source_kind: String = row.get(2)?;
-                let title: String = row.get(3)?;
-                let payload: String = row.get(4)?;
-                let priority_boost: f64 = row.get(5)?;
-                let reused_in_solving: i64 = row.get(6)?;
-                let heldout_target_wins: i64 = row.get(7)?;
-                let heldout_target_tests: i64 = row.get(8)?;
-                let free_solve_gain: f64 = row.get(9)?;
-                let learning_value = artifact_learning_value(
-                    priority_boost,
-                    reused_in_solving,
-                    heldout_target_wins,
-                    heldout_target_tests,
-                    free_solve_gain,
-                );
-                let transfer_value =
-                    artifact_transfer_value(heldout_target_wins, heldout_target_tests, reused_in_solving);
-                Ok(EmbeddingDoc {
-                    id: format!("artifact::{domain}::{id}"),
-                    domain,
-                    text: format!(
-                        "{title} {payload} __meta_learning_value={learning_value:.3} __meta_transfer_value={transfer_value:.3}"
-                    ),
-                    source_kind: format!("{source_kind}::{learning_value:.3}::{transfer_value:.3}"),
-                    representation_family: representation_family_for_source(&source_kind).into(),
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for doc in artifact_docs {
-            self.add(&doc);
+        for source_doc in docs {
+            self.add(&source_doc.doc);
+            self.state
+                .source_manifest
+                .insert(source_doc.doc.id.clone(), source_doc.version);
             added += 1;
         }
         self.rebuild_prototypes();
@@ -210,10 +234,110 @@ impl EmbeddingsIndex {
         Ok(added)
     }
 
+    /// Refresh the index without forcing a full rebuild when the source corpus only changed
+    /// incrementally.
+    pub fn refresh_from_memory(&mut self, db: &Db, limit: usize) -> Result<usize> {
+        if self.needs_rebuild()
+            || self.state.source_manifest.is_empty()
+            || self.state.source_manifest.len() != self.state.index.len()
+            || self
+                .state
+                .source_manifest
+                .keys()
+                .any(|doc_id| !self.state.index.contains_key(doc_id))
+        {
+            return self.rebuild_from_memory(db, limit);
+        }
+
+        let docs = collect_memory_docs(db, limit)?;
+        let latest_manifest: HashMap<String, String> = docs
+            .iter()
+            .map(|entry| (entry.doc.id.clone(), entry.version.clone()))
+            .collect();
+        if latest_manifest == self.state.source_manifest {
+            return Ok(0);
+        }
+
+        let latest_ids: HashSet<_> = latest_manifest.keys().cloned().collect();
+        let stale_ids: Vec<_> = self
+            .state
+            .source_manifest
+            .keys()
+            .filter(|doc_id| !latest_ids.contains(*doc_id))
+            .cloned()
+            .collect();
+
+        let mut changed = 0usize;
+        for doc_id in stale_ids {
+            if self.remove_doc(&doc_id) {
+                changed += 1;
+            }
+        }
+
+        for source_doc in docs {
+            let current_version = self
+                .state
+                .source_manifest
+                .get(&source_doc.doc.id)
+                .map(String::as_str);
+            if current_version == Some(source_doc.version.as_str()) {
+                continue;
+            }
+            self.upsert_doc(&source_doc.doc, &source_doc.version);
+            changed += 1;
+        }
+
+        if changed > 0 {
+            self.rebuild_prototypes();
+        }
+        Ok(changed)
+    }
+
+    fn remove_doc(&mut self, doc_id: &str) -> bool {
+        let Some(tf) = self.state.index.remove(doc_id) else {
+            self.state.metadata.remove(doc_id);
+            self.state.semantic_index.remove(doc_id);
+            self.state.source_manifest.remove(doc_id);
+            return false;
+        };
+
+        for term in tf.keys() {
+            let mut remove_term = false;
+            if let Some(df) = self.state.df.get_mut(term) {
+                *df = df.saturating_sub(1);
+                remove_term = *df == 0;
+            }
+            if remove_term {
+                self.state.df.remove(term);
+            }
+        }
+
+        self.state.metadata.remove(doc_id);
+        self.state.semantic_index.remove(doc_id);
+        self.state.source_manifest.remove(doc_id);
+        self.state.total_docs = self.state.total_docs.saturating_sub(1);
+        self.dirty = true;
+        true
+    }
+
+    fn upsert_doc(&mut self, doc: &EmbeddingDoc, version: &str) {
+        let _ = self.remove_doc(&doc.id);
+        self.add(doc);
+        self.state
+            .source_manifest
+            .insert(doc.id.clone(), version.to_string());
+    }
+
     /// Add a document to the index.
     pub fn add(&mut self, doc: &EmbeddingDoc) {
         if self.state.index.len() >= MAX_INDEX {
             return; // capacity guard
+        }
+        if self.state.semantic_backend.is_empty() {
+            self.state.semantic_backend = current_semantic_backend_id();
+        }
+        if self.state.semantic_dim == 0 {
+            self.state.semantic_dim = current_semantic_dim();
         }
         let tokens = tokenize_enriched(&doc.text, &doc.representation_family);
         let tf = term_frequency(&tokens);
@@ -256,11 +380,13 @@ impl EmbeddingsIndex {
         if self.state.total_docs == 0 {
             return vec![];
         }
-        let tokens = tokenize_enriched(text, representation_family_for_text(text));
+        let query_family = representation_family_for_text(text);
+        let tokens = tokenize_enriched(text, query_family);
         let tf = term_frequency(&tokens);
         let query_vec = self.tfidf_vector(&tf);
         let query_norm = l2_norm(&query_vec);
-        let query_semantic = semantic_projection(text, representation_family_for_text(text));
+        let query_semantic = semantic_projection(text, query_family);
+        let dense_backend = self.state.semantic_backend.starts_with("dense:");
         if query_norm < 1e-9 {
             return vec![];
         }
@@ -281,16 +407,23 @@ impl EmbeddingsIndex {
                     .state
                     .semantic_index
                     .get(id)
+                    .filter(|doc_semantic| doc_semantic.len() == query_semantic.len())
                     .map(|doc_semantic| dense_cosine(&query_semantic, doc_semantic))
                     .or_else(|| {
                         self.state.metadata.get(id).map(|meta| {
-                            let fallback =
-                                semantic_projection(&meta.snippet, &meta.representation_family);
+                            let fallback = fallback_semantic_projection(
+                                &meta.snippet,
+                                &meta.representation_family,
+                            );
                             dense_cosine(&query_semantic, &fallback)
                         })
                     })
                     .unwrap_or(0.0);
-                let sim = (lexical_sim * 0.68) + (semantic_sim * 0.32);
+                let sim = if dense_backend {
+                    (lexical_sim * 0.42) + (semantic_sim * 0.58)
+                } else {
+                    (lexical_sim * 0.68) + (semantic_sim * 0.32)
+                };
                 (id.clone(), sim)
             })
             .collect();
@@ -420,6 +553,13 @@ impl EmbeddingsIndex {
             "total_docs": self.state.total_docs,
             "vocab_size": self.state.vocab.len(),
             "index_size": self.state.index.len(),
+            "semantic_backend": if self.state.semantic_backend.is_empty() {
+                "unknown"
+            } else {
+                self.state.semantic_backend.as_str()
+            },
+            "semantic_dim": self.state.semantic_dim,
+            "dense_embedder_available": dense_embedder_available(),
             "prototype_count": self.state.prototypes.len(),
             "avg_learning_value": average_meta_value(&self.state.metadata, |m| m.learning_value),
             "avg_transfer_value": average_meta_value(&self.state.metadata, |m| m.transfer_value),
@@ -554,6 +694,263 @@ impl Default for EmbeddingsIndex {
     }
 }
 
+fn collect_memory_docs(db: &Db, limit: usize) -> Result<Vec<MemorySourceDoc>> {
+    let mut docs = Vec::new();
+
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT domain, subject, predicate, value, confidence, evidence_for, evidence_against, updated_at
+         FROM facts
+         ORDER BY confidence DESC, updated_at DESC
+         LIMIT ?1",
+    )?;
+    let fact_docs = stmt
+        .query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    for (
+        domain,
+        subject,
+        predicate,
+        value,
+        confidence,
+        evidence_for,
+        evidence_against,
+        updated_at,
+    ) in fact_docs
+    {
+        let learning_value = fact_learning_value(confidence, evidence_for, evidence_against);
+        let transfer_value = fact_transfer_value(confidence, evidence_for);
+        let raw_text = format!(
+            "{subject} {predicate} {value} __meta_learning_value={learning_value:.3} __meta_transfer_value={transfer_value:.3}"
+        );
+        let Some((text, meta)) = raw_text.split_once(" __meta_learning_value=") else {
+            continue;
+        };
+        let Some(compact) = compact_grounded_claim(text) else {
+            continue;
+        };
+        let text = format!("{compact} __meta_learning_value={meta}");
+        let doc = EmbeddingDoc {
+            id: format!("fact::{domain}::{subject}::{predicate}"),
+            domain,
+            text,
+            source_kind: format!("fact::{learning_value:.3}::{transfer_value:.3}"),
+            representation_family: "grounded".into(),
+        };
+        docs.push(MemorySourceDoc {
+            version: memory_doc_version(&updated_at, &doc),
+            doc,
+        });
+    }
+
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT artifact_key, domain, source_kind, title, payload_json,
+                priority_boost, reused_in_solving, heldout_target_wins, heldout_target_tests,
+                free_solve_gain, updated_at
+         FROM acquisition_artifacts
+         WHERE verified = 1
+         ORDER BY updated_at DESC
+         LIMIT ?1",
+    )?;
+    let artifact_docs = stmt
+        .query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, f64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, f64>(9)?,
+                row.get::<_, String>(10)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    for (
+        artifact_key,
+        domain,
+        source_kind,
+        title,
+        payload,
+        priority_boost,
+        reused_in_solving,
+        heldout_target_wins,
+        heldout_target_tests,
+        free_solve_gain,
+        updated_at,
+    ) in artifact_docs
+    {
+        let learning_value = artifact_learning_value(
+            priority_boost,
+            reused_in_solving,
+            heldout_target_wins,
+            heldout_target_tests,
+            free_solve_gain,
+        );
+        let transfer_value =
+            artifact_transfer_value(heldout_target_wins, heldout_target_tests, reused_in_solving);
+        let raw_text = format!(
+            "{title} {payload} __meta_learning_value={learning_value:.3} __meta_transfer_value={transfer_value:.3}"
+        );
+        let Some((text, meta)) = raw_text.split_once(" __meta_learning_value=") else {
+            continue;
+        };
+        let Some(compact) = compact_grounded_claim(text) else {
+            continue;
+        };
+        let text = format!("{compact} __meta_learning_value={meta}");
+        let doc = EmbeddingDoc {
+            id: format!("artifact::{domain}::{artifact_key}"),
+            domain,
+            text,
+            source_kind: format!("{source_kind}::{learning_value:.3}::{transfer_value:.3}"),
+            representation_family: representation_family_for_source(&source_kind).into(),
+        };
+        docs.push(MemorySourceDoc {
+            version: memory_doc_version(&updated_at, &doc),
+            doc,
+        });
+    }
+
+    Ok(docs)
+}
+
+fn memory_doc_version(updated_at: &str, doc: &EmbeddingDoc) -> String {
+    format!(
+        "{updated_at}:{}:{}",
+        stable_hash(&doc.text),
+        stable_hash(&doc.source_kind)
+    )
+}
+
+impl DenseEmbedder {
+    fn load() -> Result<Self> {
+        let api = HfApi::new().context("initializing Hugging Face API client")?;
+        let repo = api.model(DENSE_MODEL_ID.to_string());
+        let config_path = repo
+            .get("config.json")
+            .with_context(|| format!("downloading {DENSE_MODEL_ID} config.json"))?;
+        let tokenizer_path = repo
+            .get("tokenizer.json")
+            .with_context(|| format!("downloading {DENSE_MODEL_ID} tokenizer.json"))?;
+        let weights_path = repo
+            .get("model.safetensors")
+            .with_context(|| format!("downloading {DENSE_MODEL_ID} model.safetensors"))?;
+        let config: BertConfig = serde_json::from_str(
+            &std::fs::read_to_string(&config_path)
+                .with_context(|| format!("reading {}", config_path.display()))?,
+        )
+        .context("parsing MiniLM config")?;
+        let tokenizer = Tokenizer::from_file(&tokenizer_path)
+            .map_err(|err| anyhow::anyhow!(err.to_string()))
+            .with_context(|| format!("loading tokenizer from {}", tokenizer_path.display()))?;
+        let (device, device_label) = select_dense_device();
+        let backend_id = format!("dense:all-minilm-l6-v2:{device_label}");
+        let vb =
+            unsafe { VarBuilder::from_mmaped_safetensors(&[weights_path], BERT_DTYPE, &device) }
+                .context("loading MiniLM safetensors")?;
+        let model = BertModel::load(vb, &config).context("building MiniLM encoder")?;
+        tracing::info!(
+            model = DENSE_MODEL_ID,
+            dim = DENSE_SEMANTIC_DIM,
+            device = device_label,
+            backend = %backend_id,
+            "dense embedder ready"
+        );
+        Ok(Self {
+            tokenizer,
+            model,
+            device,
+            model_id: DENSE_MODEL_ID.to_string(),
+            backend_id,
+        })
+    }
+
+    fn embed(&self, text: &str, representation_family: &str) -> Result<Vec<f64>> {
+        let encoding = self
+            .tokenizer
+            .encode(dense_embedding_text(text, representation_family), true)
+            .map_err(|err| anyhow::anyhow!(err.to_string()))
+            .context("tokenizing dense embedding input")?;
+
+        let mut input_ids = encoding.get_ids().to_vec();
+        let mut token_type_ids = encoding.get_type_ids().to_vec();
+        let mut attention_mask = encoding.get_attention_mask().to_vec();
+        if input_ids.is_empty() {
+            return Ok(fallback_semantic_projection(text, representation_family));
+        }
+        let max_len = DENSE_MAX_SEQ_LEN.min(input_ids.len());
+        input_ids.truncate(max_len);
+        token_type_ids.truncate(max_len);
+        attention_mask.truncate(max_len);
+        if token_type_ids.len() != input_ids.len() {
+            token_type_ids = vec![0; input_ids.len()];
+        }
+        if attention_mask.len() != input_ids.len() {
+            attention_mask = vec![1; input_ids.len()];
+        }
+
+        let input_ids = Tensor::new(input_ids.as_slice(), &self.device)?
+            .unsqueeze(0)
+            .context("building dense input ids tensor")?;
+        let token_type_ids = Tensor::new(token_type_ids.as_slice(), &self.device)?
+            .unsqueeze(0)
+            .context("building dense token types tensor")?;
+        let attention_mask_tensor = Tensor::new(attention_mask.as_slice(), &self.device)?
+            .unsqueeze(0)
+            .context("building dense attention mask tensor")?;
+        let hidden_states = self
+            .model
+            .forward(&input_ids, &token_type_ids, Some(&attention_mask_tensor))
+            .with_context(|| format!("running dense embedder {}", self.model_id))?;
+        let hidden_states = hidden_states
+            .to_vec3::<f32>()
+            .context("materializing dense hidden states")?;
+        let seq = hidden_states
+            .first()
+            .context("dense hidden states missing batch item")?;
+        let mut pooled = vec![0.0f64; DENSE_SEMANTIC_DIM];
+        let mut token_count = 0.0f64;
+        for (token_vec, &mask) in seq.iter().zip(attention_mask.iter()) {
+            if mask == 0 {
+                continue;
+            }
+            token_count += 1.0;
+            for (slot, value) in pooled.iter_mut().zip(token_vec.iter()) {
+                *slot += *value as f64;
+            }
+        }
+        if token_count <= 0.0 {
+            return Ok(fallback_semantic_projection(text, representation_family));
+        }
+        for value in &mut pooled {
+            *value /= token_count;
+        }
+        let norm = dense_l2_norm(&pooled);
+        if norm > 1e-9 {
+            for value in &mut pooled {
+                *value /= norm;
+            }
+        }
+        Ok(pooled)
+    }
+}
+
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -574,7 +971,18 @@ fn tokenize_enriched(text: &str, representation_family: &str) -> Vec<String> {
 }
 
 fn semantic_projection(text: &str, representation_family: &str) -> Vec<f64> {
-    let mut out = vec![0.0; SEMANTIC_DIM];
+    if let Some(embedder) = shared_dense_embedder() {
+        if let Ok(guard) = embedder.lock() {
+            if let Ok(embedding) = guard.embed(text, representation_family) {
+                return embedding;
+            }
+        }
+    }
+    fallback_semantic_projection(text, representation_family)
+}
+
+fn fallback_semantic_projection(text: &str, representation_family: &str) -> Vec<f64> {
+    let mut out = vec![0.0; FALLBACK_SEMANTIC_DIM];
     for (token, weight) in semantic_projection_tokens(text, representation_family) {
         project_semantic_token(&mut out, &token, weight);
     }
@@ -585,6 +993,87 @@ fn semantic_projection(text: &str, representation_family: &str) -> Vec<f64> {
         }
     }
     out
+}
+
+fn current_semantic_backend_id() -> String {
+    shared_dense_embedder()
+        .and_then(|embedder| embedder.lock().ok().map(|guard| guard.backend_id.clone()))
+        .unwrap_or_else(|| "fallback:semantic_projection_v3".to_string())
+}
+
+fn current_semantic_dim() -> usize {
+    if dense_embedder_available() {
+        DENSE_SEMANTIC_DIM
+    } else {
+        FALLBACK_SEMANTIC_DIM
+    }
+}
+
+fn dense_embedder_available() -> bool {
+    shared_dense_embedder().is_some()
+}
+
+fn shared_dense_embedder() -> Option<&'static Mutex<DenseEmbedder>> {
+    DENSE_EMBEDDER
+        .get_or_init(|| {
+            if dense_embedder_disabled() {
+                return None;
+            }
+            match DenseEmbedder::load() {
+                Ok(embedder) => Some(Mutex::new(embedder)),
+                Err(err) => {
+                    tracing::warn!(error = ?err, model = DENSE_MODEL_ID, "dense embedder unavailable; using fallback projection");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn select_dense_device() -> (Device, &'static str) {
+    #[cfg(target_os = "macos")]
+    {
+        if candle_core::utils::metal_is_available() && !dense_embedder_force_cpu() {
+            match Device::new_metal(0) {
+                Ok(device) => return (device, "metal"),
+                Err(err) => {
+                    tracing::warn!(error = ?err, "failed to initialize metal dense embedder; falling back to cpu");
+                }
+            }
+        }
+    }
+    (Device::Cpu, "cpu")
+}
+
+fn dense_embedder_disabled() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::var("SARE_DISABLE_DENSE_EMBEDDER")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn dense_embedder_force_cpu() -> bool {
+    std::env::var("SARE_FORCE_CPU_DENSE_EMBEDDER")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn dense_embedding_text(text: &str, representation_family: &str) -> String {
+    let mut context_lines = vec![format!("representation family: {representation_family}")];
+    let aliases = semantic_alias_tokens(text, representation_family);
+    if !aliases.is_empty() {
+        context_lines.push(format!("semantic aliases: {}", aliases.join(" ")));
+    }
+    let frames = abstract_frame_tokens(&text.to_ascii_lowercase(), representation_family)
+        .into_iter()
+        .map(|token| token.trim_start_matches("frame:").replace('_', " "))
+        .collect::<Vec<_>>();
+    if !frames.is_empty() {
+        context_lines.push(format!("abstract frames: {}", frames.join(", ")));
+    }
+    format!("{text}\n{}", context_lines.join("\n"))
 }
 
 fn semantic_projection_tokens(text: &str, representation_family: &str) -> Vec<(String, f64)> {
@@ -1032,6 +1521,7 @@ fn trim_centroid(weights: &mut HashMap<String, f64>, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sare_memory::{ArtifactRecord, Fact, WorldModelRepo};
 
     #[test]
     fn hybrid_query_prefers_cross_representation_neighbors() {
@@ -1160,5 +1650,124 @@ mod tests {
         );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].id, "artifact::technology::bottleneck");
+    }
+
+    #[test]
+    fn refresh_from_memory_noops_when_manifest_unchanged() {
+        let db = Db::open_in_memory().unwrap();
+        let world = WorldModelRepo::new(&db);
+        world
+            .upsert_fact(&Fact {
+                domain: "physics".into(),
+                subject: "pressure".into(),
+                predicate: "raises".into(),
+                value: "flow resistance".into(),
+                key: String::new(),
+                confidence: 0.9,
+                trust: 0.9,
+                evidence_for: 3,
+                evidence_against: 0,
+                strength: "strong".into(),
+                valid_until: None,
+                source: "test".into(),
+            })
+            .unwrap();
+
+        let mut index = EmbeddingsIndex::new();
+        let first = index.rebuild_from_memory(&db, 64).unwrap();
+        let second = index.refresh_from_memory(&db, 64).unwrap();
+
+        assert_eq!(first, 1);
+        assert_eq!(second, 0);
+        assert_eq!(index.total_docs(), 1);
+    }
+
+    #[test]
+    fn refresh_from_memory_updates_changed_fact_without_full_reset() {
+        let db = Db::open_in_memory().unwrap();
+        let world = WorldModelRepo::new(&db);
+        world
+            .upsert_fact(&Fact {
+                domain: "technology".into(),
+                subject: "queue depth".into(),
+                predicate: "signals".into(),
+                value: "load".into(),
+                key: String::new(),
+                confidence: 0.8,
+                trust: 0.8,
+                evidence_for: 2,
+                evidence_against: 0,
+                strength: "moderate".into(),
+                valid_until: None,
+                source: "test".into(),
+            })
+            .unwrap();
+
+        let mut index = EmbeddingsIndex::new();
+        index.rebuild_from_memory(&db, 64).unwrap();
+        let original_manifest = index.state.source_manifest.clone();
+
+        world
+            .upsert_fact(&Fact {
+                domain: "technology".into(),
+                subject: "queue depth".into(),
+                predicate: "signals".into(),
+                value: "backpressure".into(),
+                key: String::new(),
+                confidence: 0.85,
+                trust: 0.85,
+                evidence_for: 3,
+                evidence_against: 0,
+                strength: "strong".into(),
+                valid_until: None,
+                source: "test".into(),
+            })
+            .unwrap();
+
+        let changed = index.refresh_from_memory(&db, 64).unwrap();
+        let doc_id = "fact::technology::queue depth::signals";
+        let snippet = &index.state.metadata.get(doc_id).unwrap().snippet;
+
+        assert_eq!(changed, 1);
+        assert_ne!(index.state.source_manifest, original_manifest);
+        assert!(snippet.contains("backpressure"));
+        assert!(!snippet.contains("load"));
+    }
+
+    #[test]
+    fn refresh_from_memory_removes_deleted_artifacts() {
+        let db = Db::open_in_memory().unwrap();
+        let repo = LearningRepo::new(&db);
+        repo.upsert_artifact(&ArtifactRecord {
+            artifact_key: "artifact-1".into(),
+            domain: "technology".into(),
+            source_kind: "book_ingest".into(),
+            source_locator: "test".into(),
+            title: "Retry loops stabilize transient failures".into(),
+            verified: true,
+            priority_boost: 0.4,
+            reused_in_solving: 1,
+            heldout_target_wins: 1,
+            heldout_target_tests: 1,
+            free_solve_gain: 0.1,
+            payload: serde_json::json!({"summary": "retry with backoff avoids overload"}),
+        })
+        .unwrap();
+
+        let mut index = EmbeddingsIndex::new();
+        index.rebuild_from_memory(&db, 64).unwrap();
+        assert_eq!(index.total_docs(), 1);
+
+        db.conn()
+            .execute(
+                "DELETE FROM acquisition_artifacts WHERE artifact_key = ?1",
+                ["artifact-1"],
+            )
+            .unwrap();
+
+        let changed = index.refresh_from_memory(&db, 64).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(index.total_docs(), 0);
+        assert!(index.state.index.is_empty());
     }
 }

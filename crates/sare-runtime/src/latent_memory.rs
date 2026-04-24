@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sare_memory::{Db, LearningRepo};
 
+use crate::text_hygiene::{compact_artifact_probe_text, compact_grounded_claim};
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LatentPrototype {
     pub domain: String,
@@ -60,12 +62,16 @@ impl LatentMemory {
 
         for (domain, subject, predicate, value, confidence, evidence_for, evidence_against) in rows
         {
+            let Some(compact) = compact_grounded_claim(&format!("{subject} {predicate} {value}"))
+            else {
+                continue;
+            };
             let entry = groups
                 .entry((domain, "grounded".into()))
                 .or_insert_with(|| (0, 0.0, BTreeMap::new(), 0.0, 0.0));
             entry.0 += 1;
             entry.1 += confidence;
-            accumulate_keywords(&mut entry.2, &format!("{subject} {predicate} {value}"));
+            accumulate_keywords(&mut entry.2, &compact);
             entry.3 += fact_learning_value(confidence, evidence_for, evidence_against);
             entry.4 += fact_transfer_value(confidence, evidence_for);
         }
@@ -106,13 +112,18 @@ impl LatentMemory {
             free_solve_gain,
         ) in rows
         {
+            let payload_value = serde_json::from_str::<serde_json::Value>(&payload)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let Some(compact) = compact_artifact_probe_text(&title, &payload_value) else {
+                continue;
+            };
             let family = representation_family_for_source(&source_kind).to_string();
             let entry = groups
                 .entry((domain, family))
                 .or_insert_with(|| (0, 0.0, BTreeMap::new(), 0.0, 0.0));
             entry.0 += 1;
             entry.1 += priority_boost.max(0.1);
-            accumulate_keywords(&mut entry.2, &format!("{title} {payload}"));
+            accumulate_keywords(&mut entry.2, &compact);
             entry.3 += artifact_learning_value(
                 priority_boost,
                 reused_in_solving,

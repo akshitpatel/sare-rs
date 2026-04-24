@@ -62,11 +62,7 @@ impl CognitionEngine {
         } else {
             format!("{domain} {}", subjects.join(" "))
         };
-        let mut embeddings = EmbeddingsIndex::load(db)?;
-        if embeddings.is_empty() {
-            let _ = embeddings.rebuild_from_memory(db, 2_000)?;
-            let _ = embeddings.save(db);
-        }
+        let embeddings = EmbeddingsIndex::load_ready(db, 2_000)?;
         let semantic_match_rows = embeddings
             .query_hybrid(&semantic_query, domain, 6, true)
             .into_iter()

@@ -9,7 +9,10 @@ use crate::goal_setter::GoalSetter;
 use crate::self_model::SelfModelSnapshot;
 use anyhow::Result;
 use sare_ingest::WorldModelDelta;
-use sare_memory::{ConceptFormationRepo, Db, LearningRepo, SourceReuseRow, SourceTaskCount};
+use sare_memory::{
+    AbstractionRepo, AbstractionStatus, ConceptFormationRepo, Db, EpisodesRepo, LearningRepo,
+    SourceReuseRow, SourceTaskCount,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -26,6 +29,12 @@ pub struct AutonomousQuotas {
     pub goal_weights: HashMap<String, f64>,
     /// Mapping from domain to curiosity weight (0.0 = neutral).
     pub curiosity_weights: HashMap<String, f64>,
+    /// Mapping from domain to pressure created by eval-verified abstractions awaiting transfer.
+    pub abstraction_pressure: HashMap<String, f64>,
+    /// Mapping from domain to pressure created by pending transfer opportunities.
+    pub transfer_opportunity_pressure: HashMap<String, f64>,
+    /// Mapping from mutation family / generator kind to replay penalty.
+    pub replay_family_penalty: HashMap<String, f64>,
     /// Global difficulty target for problem mutation (0.0 to 1.0).
     pub global_difficulty: f64,
     /// Percentage of the batch reserved for failed frontier problems.
@@ -218,6 +227,9 @@ impl LearningDirector {
             compute_source_expected_gain(&source_rows, &source_counts, self_model);
         let goal_weights = load_goal_weights(db);
         let curiosity_weights = load_curiosity_weights(db);
+        let abstraction_pressure = load_abstraction_pressure(db);
+        let transfer_opportunity_pressure = load_transfer_opportunity_pressure(db);
+        let replay_family_penalty = load_replay_family_penalty(db);
         let (
             workspace_focus_domain,
             workspace_focus_source,
@@ -239,6 +251,12 @@ impl LearningDirector {
 
         for (domain, pressure) in &self_model.transfer_failure_pressure {
             *domain_weights.entry(domain.clone()).or_insert(0.0) += pressure.min(0.4);
+        }
+        for (domain, pressure) in &abstraction_pressure {
+            *domain_weights.entry(domain.clone()).or_insert(0.0) += pressure.min(0.35);
+        }
+        for (domain, pressure) in &transfer_opportunity_pressure {
+            *domain_weights.entry(domain.clone()).or_insert(0.0) += pressure.min(0.45);
         }
 
         let total_weight: f64 = domain_weights.values().sum::<f64>().max(1.0);
@@ -265,6 +283,9 @@ impl LearningDirector {
             source_expected_gain,
             goal_weights,
             curiosity_weights,
+            abstraction_pressure,
+            transfer_opportunity_pressure,
+            replay_family_penalty,
             global_difficulty,
             frontier_quota,
             workspace_focus_domain,
@@ -325,6 +346,151 @@ fn load_workspace_focus(db: &Db) -> (Option<String>, Option<String>, Option<Stri
         .map(str::to_string);
     let score = payload.get("score").and_then(Value::as_f64).unwrap_or(0.0);
     (domain, source, module, score)
+}
+
+fn load_abstraction_pressure(db: &Db) -> HashMap<String, f64> {
+    let repo = AbstractionRepo::new(db);
+    repo.by_status(AbstractionStatus::EvalVerified, 128)
+        .unwrap_or_default()
+        .into_iter()
+        .fold(HashMap::new(), |mut acc, abstraction| {
+            let pressure = (0.15
+                + abstraction.confidence.min(1.0) * 0.35
+                + (abstraction.support_count.min(12) as f64 / 12.0) * 0.25)
+                .min(1.0);
+            *acc.entry(abstraction.domain).or_insert(0.0) += pressure;
+            acc
+        })
+}
+
+fn load_transfer_opportunity_pressure(db: &Db) -> HashMap<String, f64> {
+    let repo = AbstractionRepo::new(db);
+    repo.pending_transfer(256)
+        .unwrap_or_default()
+        .into_iter()
+        .fold(HashMap::new(), |mut acc, opportunity| {
+            *acc.entry(opportunity.target_domain).or_insert(0.0) +=
+                (0.2 + opportunity.confidence.min(1.0) * 0.8).min(1.2);
+            acc
+        })
+}
+
+fn load_replay_family_penalty(db: &Db) -> HashMap<String, f64> {
+    let repo = LearningRepo::new(db);
+    let mut penalties = HashMap::new();
+    for task in repo
+        .pending_tasks_by_source("transfer_probe", 512)
+        .unwrap_or_default()
+    {
+        let family = task
+            .last_result
+            .get("mutation_family")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                task.last_result
+                    .get("generator_kind")
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("transfer_probe");
+        *penalties
+            .entry(format!("family::{}", normalize_replay_label(family)))
+            .or_insert(0.0) += 0.12;
+    }
+
+    let episodes = EpisodesRepo::new(db)
+        .recent_episodes(512)
+        .unwrap_or_default();
+    if episodes.is_empty() {
+        return penalties;
+    }
+
+    let mut family_counts = HashMap::new();
+    let mut domain_counts = HashMap::new();
+    let mut source_counts = HashMap::new();
+    for episode in episodes {
+        *family_counts
+            .entry(expression_replay_penalty_family(
+                &episode.domain,
+                &episode.problem,
+            ))
+            .or_insert(0usize) += 1;
+        *domain_counts
+            .entry(episode.domain.clone())
+            .or_insert(0usize) += 1;
+        if let Some(source_kind) = episode.metadata.get("source_kind").and_then(Value::as_str) {
+            *source_counts
+                .entry(source_kind.to_string())
+                .or_insert(0usize) += 1;
+        }
+    }
+
+    for (family, count) in family_counts {
+        if count < 3 {
+            continue;
+        }
+        *penalties.entry(format!("family::{family}")).or_insert(0.0) +=
+            (((count - 2) as f64) * 0.18).min(1.8);
+    }
+
+    let total_events = domain_counts.values().sum::<usize>().max(1) as f64;
+    for (domain, count) in domain_counts {
+        let share = count as f64 / total_events;
+        if count < 24 && share < 0.28 {
+            continue;
+        }
+        *penalties.entry(format!("domain::{domain}")).or_insert(0.0) +=
+            (((share - 0.22).max(0.0) * 5.0) + ((count as f64) / 96.0)).min(2.4);
+    }
+
+    for (source_kind, count) in source_counts {
+        let share = count as f64 / total_events;
+        if count < 32 && share < 0.40 {
+            continue;
+        }
+        *penalties
+            .entry(format!("source::{source_kind}"))
+            .or_insert(0.0) +=
+            (((share - 0.35).max(0.0) * 4.0) + ((count as f64) / 128.0)).min(1.6);
+    }
+    penalties
+}
+
+fn expression_replay_penalty_family(domain: &str, expression: &str) -> String {
+    let trimmed = expression.trim();
+    let label = if let Some((prefix, _)) = trimmed.split_once(':') {
+        let words = prefix.split_whitespace().count();
+        if (2..=18).contains(&words) {
+            prefix.trim().to_string()
+        } else {
+            trimmed
+                .split_whitespace()
+                .take(10)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    } else {
+        trimmed
+            .split_whitespace()
+            .take(10)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!("{}::{}", domain, normalize_replay_label(&label))
+}
+
+fn normalize_replay_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut last_was_sep = false;
+    for ch in value.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_was_sep = false;
+        } else if !last_was_sep {
+            out.push('_');
+            last_was_sep = true;
+        }
+    }
+    out.trim_matches('_').chars().take(72).collect()
 }
 
 fn symbolic_bias_domain(domain: &str) -> bool {
@@ -569,7 +735,7 @@ fn recent_hypothesis_pressure(repo: &LearningRepo<'_>) -> Result<HypothesisPress
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sare_memory::{ArtifactRecord, LearningTask};
+    use sare_memory::{ArtifactRecord, Episode, EpisodesRepo, LearningTask};
     use serde_json::Value;
 
     #[test]
@@ -689,6 +855,53 @@ mod tests {
                     .get("failure_replay")
                     .copied()
                     .unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn compute_policy_penalizes_recent_domain_and_family_replay() {
+        let db = Db::open_in_memory().unwrap();
+        let episodes = EpisodesRepo::new(&db);
+        for _ in 0..12 {
+            let mut episode = Episode::new(
+                "knowledge",
+                "Grounded causal check: In knowledge, identify one concrete cause -> effect link and cite the supporting evidence",
+                true,
+            );
+            episode.metadata = serde_json::json!({"source_kind": "dataset"});
+            episodes.insert(&episode).unwrap();
+        }
+
+        let policy = LearningDirector::compute_policy(
+            &db,
+            &SelfModelSnapshot::default(),
+            &WorldModelDelta::default(),
+        )
+        .unwrap();
+
+        assert!(
+            policy
+                .replay_family_penalty
+                .get("domain::knowledge")
+                .copied()
+                .unwrap_or_default()
+                > 0.0
+        );
+        assert!(
+            policy
+                .replay_family_penalty
+                .get("source::dataset")
+                .copied()
+                .unwrap_or_default()
+                > 0.0
+        );
+        assert!(
+            policy
+                .replay_family_penalty
+                .get("family::knowledge::grounded_causal_check")
+                .copied()
+                .unwrap_or_default()
+                > 0.0
         );
     }
 }
